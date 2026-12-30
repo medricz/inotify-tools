@@ -4,8 +4,9 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::mem;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -192,6 +193,8 @@ pub(crate) struct Watch {
     target: Option<(u64, u64)>,
     /// The kernel sent `IN_IGNORED`; only the statistics are still used.
     dropped: bool,
+    /// Found in a partly excluded directory, and surely still in there.
+    unlisted: bool,
 }
 
 impl Drop for Watch {
@@ -284,6 +287,9 @@ pub struct Inotifytools {
     displaced: BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
     /// Watches renamed by the last `replace_filename`.
     last_moved: BTreeSet<u64>,
+    /// Excluded directories with listed paths in them (true), and listed paths
+    /// (false).
+    partly_excluded: HashMap<PathBuf, bool>,
 
     /// strftime format for `%T`; like the original, "" still counts as set.
     timefmt: Option<Vec<u8>>,
@@ -345,6 +351,7 @@ impl Inotifytools {
             by_filename: BTreeMap::new(),
             displaced: BTreeMap::new(),
             last_moved: BTreeSet::new(),
+            partly_excluded: HashMap::new(),
             timefmt: None,
             regex: None,
             invert_regexp: false,
@@ -446,6 +453,7 @@ impl Inotifytools {
         self.extra_ids.clear();
         self.displaced.clear();
         self.last_moved.clear();
+        self.partly_excluded.clear();
         self.watches.clear();
     }
 
@@ -524,6 +532,7 @@ impl Inotifytools {
             wd,
             dirf,
             dropped: false,
+            unlisted: false,
             stats: WatchStats::default(),
         });
 
@@ -551,6 +560,16 @@ impl Inotifytools {
             }
             self.watches.insert(id, w);
         }
+        if !self.partly_excluded.is_empty() {
+            // It was just found here, so earlier moves don't matter anymore.
+            let unlisted = self.is_unlisted(filename);
+            for id in self.watches_from_wd(wd) {
+                let w = self.watches.get_mut(&id).unwrap();
+                if w.filename.to_bytes() == filename {
+                    w.unlisted = unlisted;
+                }
+            }
+        }
         Some(wd)
     }
 
@@ -562,6 +581,8 @@ impl Inotifytools {
             self.free_second_name(old);
         }
         if let Some(old) = self.by_filename.insert(name.to_vec(), id) {
+            // Another file has the name now, so where this one is isn't known.
+            self.watches.get_mut(&old).unwrap().unlisted = false;
             if let Some(from) = from {
                 self.displaced.insert(name.to_vec(), (old, from));
             } else {
@@ -746,6 +767,46 @@ impl Inotifytools {
     pub fn filename_from_wd(&mut self, wd: i32) -> Vec<u8> {
         let p = self.filename_from_wd_ptr(wd);
         unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
+    }
+
+    /// Set the excluded directories that have to be watched when they appear,
+    /// because of listed paths in them (true), and the listed paths (false).
+    pub fn set_partly_excluded(&mut self, paths: HashMap<PathBuf, bool>) {
+        self.partly_excluded = paths;
+    }
+
+    fn is_unlisted(&self, path: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut dirs = Path::new(OsStr::from_bytes(path)).ancestors();
+        dirs.find_map(|dir| self.partly_excluded.get(dir)) == Some(&true)
+    }
+
+    /// Whether an event is in a partly excluded directory, but not about a
+    /// listed path.  After a move, a filename can be wrong, so it isn't enough
+    /// that it's in there: the watch must have been found there, too.
+    pub fn is_unlisted_event(&self, ev: &Event) -> bool {
+        if self.partly_excluded.is_empty() {
+            return false;
+        }
+        let ids = self.watches_from_wd(ev.wd);
+        !ids.is_empty()
+            && ids.iter().all(|&id| {
+                let w = self.watch(id);
+                w.unlisted && self.is_unlisted(&cat!(w.filename, ev.name))
+            })
+    }
+
+    /// The directory `name` ("dir/") was moved out of a partly excluded one, or
+    /// where to is not known.  What is in it stays watched.
+    pub fn directory_left(&mut self, name: &[u8]) {
+        if self.partly_excluded.is_empty() {
+            return;
+        }
+        let inside = self.by_filename.range(name.to_vec()..);
+        for (_, id) in inside.take_while(|(file, _)| file.starts_with(name)) {
+            self.watches.get_mut(id).unwrap().unlisted = false;
+        }
     }
 
     /// The watch filename and length of its directory part for an event.
@@ -1723,6 +1784,10 @@ impl Inotifytools {
             } else {
                 let len = self.rd_u32(self.ret_off + 12) as i32;
                 self.first_byte += EVENT_SIZE as i32 + len;
+                if self.rd_u32(self.ret_off + 4) & IN_Q_OVERFLOW as u32 != 0 {
+                    // A move can be missing, so any filename can be wrong.
+                    self.watches.values_mut().for_each(|w| w.unlisted = false);
+                }
                 if self.rd_u32(self.ret_off + 4) & IN_IGNORED as u32 != 0 {
                     // Keep the name available while the caller handles the event.
                     let wd = self.rd_u32(self.ret_off) as i32;
@@ -1760,6 +1825,12 @@ impl Inotifytools {
                 if !keep_for_recursion {
                     let ev = self.current_event();
                     if !self.event_matches_filter(&ev) {
+                        if mask & IN_MOVED_FROM != 0 {
+                            // The caller can't follow this move.
+                            if let Some(dir) = self.dirpath_from_event(&ev) {
+                                self.directory_left(&dir);
+                            }
+                        }
                         continue;
                     }
                 }

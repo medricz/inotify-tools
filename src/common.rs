@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -539,12 +539,13 @@ fn resolve(
 /// Follows directory creation and moves to keep recursive watches current.
 pub struct MoveTracker {
     moved_from: Option<Vec<u8>>,
+    cookie: u32,
     /// Directories not to watch when they appear.
     exclude_dirs: HashSet<Vec<u8>>,
 }
 
 impl MoveTracker {
-    pub fn new(list: FileList, recursive: bool) -> MoveTracker {
+    pub fn new(lib: &mut Inotifytools, list: FileList, recursive: bool) -> MoveTracker {
         let mut exclude_dirs = list.exclude_files;
         if recursive && !exclude_dirs.is_empty() {
             let cwd = current_dir();
@@ -552,15 +553,49 @@ impl MoveTracker {
             // Listed paths, the symlinks they use, and everything above those:
             // skipping one of them would lose a listed path that comes back.
             let mut keep = HashSet::new();
+            let mut listed = BTreeSet::new();
             for file in &list.watch_files {
                 let real = resolve(&mut links, cwd.clone(), Some(PathBuf::new()), file);
                 keep.extend(real.ancestors().map(PathBuf::from));
+                listed.insert(real);
             }
             keep.extend(links.keys().flat_map(|link| link.ancestors()).map(PathBuf::from));
+            let mut partly_excluded = HashMap::new();
             // No lookup for exclusions, as that could hang or trigger a mount.
-            exclude_dirs.retain(|dir| !keep.contains(&resolve(&mut links, cwd.clone(), None, dir)));
+            exclude_dirs.retain(|dir| {
+                let real = resolve(&mut links, cwd.clone(), None, dir);
+                if !keep.contains(&real) {
+                    return true;
+                }
+                // A symlink in it or to it can lead somewhere else next time.
+                let mut paths = links.iter().flat_map(|(link, target)| [link, target]);
+                if !paths.any(|path| path.starts_with(&real)) {
+                    let dir = Path::new(OsStr::from_bytes(dir));
+                    partly_excluded.insert(dir.to_path_buf(), true);
+                    let inside = listed.range(real.clone()..);
+                    let inside = inside.map_while(|file| file.strip_prefix(&real).ok());
+                    partly_excluded.extend(inside.map(|file| (dir.join(file), false)));
+                }
+                false
+            });
+            if !partly_excluded.is_empty() && !lib.fanotify_mode() {
+                // "excluded/../dir" isn't in "excluded".
+                let files = list.watch_files.iter().map(|file| OsStr::from_bytes(file).into());
+                partly_excluded.extend(files.map(|file| (file, false)));
+                lib.set_partly_excluded(partly_excluded);
+            }
         }
-        MoveTracker { moved_from: None, exclude_dirs }
+        MoveTracker { moved_from: None, cookie: 0, exclude_dirs }
+    }
+
+    /// To be called before reporting an event.  If it isn't the other half of
+    /// the last move, the directory can be anywhere, even where nothing is watched.
+    pub fn check_moved(&self, lib: &mut Inotifytools, event: &Event) {
+        if let Some(mf) = &self.moved_from {
+            if event.cookie != self.cookie {
+                lib.directory_left(mf);
+            }
+        }
     }
 
     /// Handle an event.  With `announce`, new directories are reported
@@ -603,9 +638,14 @@ impl MoveTracker {
             if !lib.watch_tree(&new_file, events, &self.exclude_dirs, true) {
                 let e = strerror(lib.error());
                 out(cat!("Couldn't watch new directory ", new_file, ": ", e, "\n"));
+                if lib.error() == libc::ENOSPC {
+                    // Moves to unwatched directories can't be followed.
+                    lib.set_partly_excluded(HashMap::new());
+                }
             }
         } else if mask & IN_MOVED_FROM != 0 {
             self.moved_from = lib.dirpath_from_event(event);
+            self.cookie = event.cookie;
             // if not watched...
             if lib.wd_from_filename(self.moved_from.as_deref().unwrap_or_default()) == -1 {
                 self.moved_from = None;
@@ -614,6 +654,10 @@ impl MoveTracker {
             if let Some(mf) = self.moved_from.take() {
                 let new_name = lib.dirpath_from_event(event).unwrap_or_default();
                 lib.replace_filename(&mf, &new_name);
+                // The event is only unlisted if the new place is.
+                if !lib.is_unlisted_event(event) {
+                    lib.directory_left(&new_name);
+                }
             }
         }
     }

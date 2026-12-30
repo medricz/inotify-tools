@@ -383,7 +383,7 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
-    let mut moves = MoveTracker::new(list, o.monitor && recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, o.monitor && recursive);
 
     if o.quiet == 0 {
         output_error(sysl, cat!("Watches established.\n"));
@@ -419,6 +419,7 @@ fn real_main() -> i32 {
             && (output_has_path || event.name.is_empty())
             && is_output_write(&mut lib, &event);
         let mask = if own { 0 } else { event.mask as i32 };
+        moves.check_moved(&mut lib, &event);
         // New directories bypass the library filter on recursive watches so
         // that we can watch their children, not necessarily report the event.
         let report = !has_include
@@ -426,7 +427,7 @@ fn real_main() -> i32 {
             || !recursive
             || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
-        if report && o.quiet < 2 && mask & orig_events != 0 {
+        if report && o.quiet < 2 && mask & orig_events != 0 && !lib.is_unlisted_event(&event) {
             output_event(&mut lib, &o, &event);
         }
 
