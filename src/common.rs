@@ -2,10 +2,11 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use inotifytools::cio::{errno, set_errno, strerror};
 use inotifytools::consts::*;
@@ -452,6 +453,9 @@ pub fn watch_list(
 ) -> bool {
     let backend = if fanotify { "fanotify" } else { "inotify" };
     let resource = if fanotify { "marks" } else { "watches" };
+    for file in &list.watch_files {
+        lib.listed_dirs.insert(cat!(file.strip_suffix(b"/").unwrap_or(file), "/"));
+    }
     for this_file in &list.watch_files {
         before(this_file);
         if scope != WatchScope::Inode {
@@ -541,12 +545,31 @@ pub struct MoveTracker {
     moved_from: Option<Vec<u8>>,
     /// Cookie of the last MOVED_FROM.
     cookie: u32,
+    /// Names to check on disk when no event is left, by the watch of their
+    /// parent, as that can be renamed too.
+    changed: BTreeSet<(i32, Vec<u8>)>,
+    /// Until the queue is empty for the first time, a directory can have moved
+    /// to a place that wasn't watched yet. Its old name is better than none.
+    starting: bool,
+    /// A listed directory can come back without a MOVED_TO on its parent.
+    listed: HashMap<i32, Vec<u8>>,
     /// Directories not to watch when they appear.
     exclude_dirs: HashSet<Vec<u8>>,
 }
 
 impl MoveTracker {
-    pub fn new(list: FileList, recursive: bool) -> MoveTracker {
+    pub fn new(lib: &mut Inotifytools, list: FileList, recursive: bool) -> MoveTracker {
+        let mut listed = HashMap::new();
+        if lib.follow_moves {
+            for file in &list.watch_files {
+                let dir = if file.ends_with(b"/") { file.clone() } else { cat!(file, "/") };
+                let wd = lib.wd_from_filename(&dir);
+                // Only the first of two names is reported.
+                if lib.filename_from_wd(wd) == dir {
+                    listed.insert(wd, dir);
+                }
+            }
+        }
         let mut exclude_dirs = if recursive { list.exclude_files } else { HashSet::new() };
         if !exclude_dirs.is_empty() {
             let cwd = current_dir();
@@ -562,7 +585,78 @@ impl MoveTracker {
             // No lookup for exclusions, as that could hang or trigger a mount.
             exclude_dirs.retain(|dir| !keep.contains(&resolve(&mut links, cwd.clone(), None, dir)));
         }
-        MoveTracker { moved_from: None, cookie: 0, exclude_dirs }
+        MoveTracker {
+            moved_from: None,
+            cookie: 0,
+            changed: BTreeSet::new(),
+            starting: true,
+            listed,
+            exclude_dirs,
+        }
+    }
+
+    /// First let queued events rename the watches, then check the changed
+    /// names on disk. A scan may have found a later rename already, or missed
+    /// a directory whose parent moved while it was being scanned.
+    pub fn next_event(
+        &mut self,
+        lib: &mut Inotifytools,
+        events: i32,
+        timeout: Option<Duration>,
+    ) -> Option<Event> {
+        if self.starting {
+            let event = lib.next_event_timeout(Some(Duration::ZERO));
+            if event.is_some() || lib.error() != 0 {
+                return event;
+            }
+            // Some moves during the first scan are never reported.
+            lib.restore_previous(b"");
+            lib.finish_move(b"");
+        }
+        let mut last = None;
+        while let Some(change) = self.changed.iter().find(|&c| Some(c) > last.as_ref()).cloned() {
+            let event = lib.next_event_timeout(Some(Duration::ZERO));
+            if event.is_some() || lib.error() != 0 {
+                return event;
+            }
+            lib.finish_move(b"");
+            last = Some(change.clone());
+            let (wd, name) = &change;
+            let parent = lib.filename_from_wd(*wd);
+            let dir = cat!(parent, name, "/");
+            let leaving = self.moved_from.as_ref() == Some(&dir);
+            if lib.still_there(lib.wd_from_filename(&dir), &dir) {
+                // Exchanged with a directory outside, so no MOVED_TO follows.
+                if leaving && !lib.is_half_exchanged(&dir) {
+                    self.moved_from = None;
+                }
+            } else if leaving || lib.is_half_exchanged(&dir) {
+                // The rest may still come, and needs the names as they are.
+                if self.starting {
+                    self.changed.remove(&change);
+                }
+                continue;
+            } else if lib.still_there(*wd, &parent) && !is_excluded(&dir, &self.exclude_dirs) {
+                let found = isdir(&dir[..dir.len() - 1]);
+                // If more moved while we looked, its events come first.
+                let event = lib.next_event_timeout(Some(Duration::ZERO));
+                if event.is_some() || lib.error() != 0 {
+                    return event;
+                }
+                self.restore_listed(lib, &dir, true);
+                if found || !self.starting {
+                    lib.forget_replaced(&dir, false);
+                }
+                if found {
+                    lib.watch_tree(&dir, events, &self.exclude_dirs, true);
+                }
+                lib.finish_move(b"");
+            }
+            self.changed.remove(&change);
+        }
+        self.starting = false;
+        self.settle(lib);
+        lib.next_event_timeout(timeout)
     }
 
     /// To be called before waiting for the next event, for `is_hidden`.
@@ -589,6 +683,30 @@ impl MoveTracker {
         })
     }
 
+    /// A directory can be listed on its own as well as moved into a
+    /// watched tree. Restore its name if it has already returned, or if it
+    /// `left` the tree and its parent isn't watched to tell us when it returns.
+    fn restore_listed(&self, lib: &mut Inotifytools, from: &[u8], left: bool) {
+        let mut back = Vec::new();
+        for (wd, name) in lib.directories_in(from) {
+            if let Some(dir) = self.listed.get(&wd) {
+                let gone = || left && !lib.still_there(wd, name) && !has_watched_parent(lib, dir);
+                if dir != name && (lib.still_there(wd, dir) || gone()) {
+                    back.push((name.to_vec(), dir));
+                }
+            }
+        }
+        for (name, dir) in back {
+            let moved: Vec<_> = lib
+                .directories_in(&name)
+                .map(|(wd, path)| (wd, cat!(dir, &path[name.len()..])))
+                .collect();
+            for (wd, path) in moved {
+                lib.set_filename_by_wd(wd, &path);
+            }
+        }
+    }
+
     /// Handle an event.  With `announce`, new directories are reported
     /// through `out`, which also receives errors.
     pub fn handle(
@@ -601,15 +719,25 @@ impl MoveTracker {
         out: &mut dyn FnMut(Vec<u8>),
     ) {
         let mask = event.mask as i32;
-        // MOVED_FROM not followed by MOVED_TO: it left the tree, unwatch it.
+        // MOVED_FROM not followed by its MOVED_TO: it left the tree. Unwatch it,
+        // unless something else has its name now. In an exchange with a directory
+        // outside, that one arrives first. After an unrelated MOVED_TO, the scan
+        // can still find it under another name.
+        let mut left = None;
         if let Some(mf) = &self.moved_from {
-            if mask & IN_MOVED_TO == 0 {
-                if !lib.remove_watch_by_filename(mf) {
+            if mask & IN_MOVED_TO == 0 || event.cookie != self.cookie {
+                self.restore_listed(lib, mf, true);
+                let wd = lib.wd_from_filename(mf);
+                if mask & IN_MOVED_TO == 0
+                    && wd != -1
+                    && !lib.still_there(wd, mf)
+                    && !lib.remove_watch_by_filename(mf)
+                {
                     out(cat!("Error removing watch on ", mf, ": ", strerror(lib.error()), "\n"));
                 }
                 // Its subdirectories are still watched.
                 lib.filenames_unsure();
-                self.moved_from = None;
+                left = self.moved_from.take();
             }
         }
         if mask & IN_Q_OVERFLOW != 0 {
@@ -620,15 +748,19 @@ impl MoveTracker {
         }
 
         // A move into the tree on its own is handled like a create below.
-        // Only distrust a pair if the cookies differ or a parent has the wrong name.
-        let is_dir = mask & IN_ISDIR != 0;
+        // Distrust a pair if a parent has the wrong name.
         if !self.exclude_dirs.is_empty()
-            && (mask & IN_MOVE != 0 && is_dir && !lib.renames_match(event.wd)
-                || mask & IN_MOVED_TO != 0
-                    && self.moved_from.is_some()
-                    && event.cookie != self.cookie)
+            && mask & IN_MOVE != 0
+            && mask & IN_ISDIR != 0
+            && !lib.renames_match(event.wd)
         {
             lib.filenames_unsure();
+        }
+        if lib.follow_moves
+            && mask & IN_ISDIR != 0
+            && mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE) != 0
+        {
+            self.changed.insert((event.wd, event.name.clone()));
         }
         if mask & IN_CREATE != 0 || (self.moved_from.is_none() && mask & IN_MOVED_TO != 0) {
             // New file - if it is a directory, watch it
@@ -639,6 +771,10 @@ impl MoveTracker {
             if is_excluded(&new_file, &self.exclude_dirs) {
                 return;
             }
+            if lib.follow_moves {
+                self.restore_listed(lib, &new_file, true);
+                lib.forget_replaced(&new_file, true);
+            }
             if announce {
                 out(cat!("Watching new directory ", new_file, "\n"));
             }
@@ -646,17 +782,49 @@ impl MoveTracker {
                 let e = strerror(lib.error());
                 out(cat!("Couldn't watch new directory ", new_file, ": ", e, "\n"));
             }
+            // Files are reported under the old name until the MOVED_FROM is
+            // read. That was just now if it left and came back.
+            if let Some(left) = left {
+                lib.finish_move(&left);
+            }
+            // A listed directory whose parent isn't watched has none, so files
+            // created right after the move would keep the old name.
+            let wd = lib.wd_from_filename(&new_file);
+            if let Some(old) = lib.previous_name(wd) {
+                if !has_watched_parent(lib, old) {
+                    let old = old.to_vec();
+                    lib.finish_move(&old);
+                }
+            }
         } else if mask & IN_MOVED_FROM != 0 {
-            self.moved_from =
-                lib.dirpath_from_event(event).filter(|name| lib.moving_directory(name));
             self.cookie = event.cookie;
+            self.moved_from = lib.dirpath_from_event(event);
+            if let Some(mf) = &self.moved_from {
+                lib.finish_move(mf);
+                lib.restore_previous(mf);
+                self.restore_listed(lib, mf, false);
+            }
+            self.moved_from = self
+                .moved_from
+                .take()
+                .filter(|name| !lib.moved_early(name) && lib.moving_directory(name));
         } else if mask & IN_MOVED_TO != 0 {
             if let Some(mf) = self.moved_from.take() {
                 let new_name = lib.dirpath_from_event(event).unwrap_or_default();
+                // In an exchange, the other directory still has the name.
+                if lib.follow_moves && !new_name.is_empty() && lib.wd_from_filename(&new_name) == -1
+                {
+                    lib.forget_replaced(&new_name, true);
+                }
                 lib.replace_filename(&mf, &new_name);
             }
         }
     }
+}
+
+fn has_watched_parent(lib: &Inotifytools, dir: &[u8]) -> bool {
+    let end = dir[..dir.len() - 1].iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    lib.wd_from_filename(&dir[..end]) != -1
 }
 
 /// `(char)-1`: getopt's end marker, compared the way the original did
@@ -687,5 +855,89 @@ mod tests {
         let l = construct_path_list(&args, None).unwrap();
         assert_eq!(l.watch_files, vec![b"a".to_vec(), b"c".to_vec()]);
         assert!(l.exclude_files.iter().eq([b"b"]));
+    }
+
+    /// Names are checked when no event is queued, which can happen before each
+    /// event of an exchange.
+    #[test]
+    fn exchange_with_an_empty_queue_in_between() {
+        let top = std::env::temp_dir().join(format!("exchange_{}", std::process::id()));
+        let path = |name: &str| cat!(top.as_os_str().as_bytes(), "/", name);
+        for gaps in 0..32 {
+            for dir in ["a/s", "a/x", "b/s", "b/y"] {
+                std::fs::create_dir_all(top.join(dir)).unwrap();
+            }
+            let mut lib = Inotifytools::new();
+            assert!(lib.initialize());
+            lib.follow_moves = true;
+            let events = IN_CREATE | IN_MOVE;
+            assert!(lib.watch_recursively(&path(""), events));
+            let list = FileList { watch_files: vec![path("")], exclude_files: HashSet::new() };
+            let mut moves = MoveTracker::new(&mut lib, list, true);
+            assert!(moves.next_event(&mut lib, events, Some(Duration::ZERO)).is_none());
+
+            let mut renamed = Vec::new();
+            for (from, to) in [("a/", "b/"), ("b/", "a/")] {
+                for sub in ["", "s/", "x/", "y/"] {
+                    let wd = lib.wd_from_filename(&path(&[from, sub].concat()));
+                    renamed.push((wd, path(&[to, sub].concat())));
+                }
+            }
+            renamed.retain(|(wd, _)| *wd != -1);
+            assert_eq!(renamed.len(), 6);
+
+            // The same result as from an exchange, which not every system has.
+            for (from, to) in [("a", "c"), ("b", "a"), ("c", "b")] {
+                std::fs::rename(top.join(from), top.join(to)).unwrap();
+            }
+            while lib.next_event_timeout(Some(Duration::ZERO)).is_some() {}
+            let wd = lib.wd_from_filename(&path(""));
+            if gaps & 16 != 0 {
+                // An earlier exchange is still being checked.
+                moves.changed.extend([(wd, b"a".to_vec()), (wd, b"b".to_vec())]);
+            }
+            let from = (IN_MOVED_FROM | IN_ISDIR) as u32;
+            let to = (IN_MOVED_TO | IN_ISDIR) as u32;
+            let halves = [(from, 1, "a"), (to, 1, "b"), (from, 2, "b"), (to, 2, "a")];
+            for (i, &(mask, cookie, name)) in halves.iter().enumerate() {
+                if gaps & 1 << i != 0 {
+                    assert!(moves.next_event(&mut lib, events, Some(Duration::ZERO)).is_none());
+                }
+                let event = Event { wd, mask, cookie, len: 16, name: name.into() };
+                moves.handle(&mut lib, &event, true, events, false, &mut |_| ());
+            }
+            for (wd, name) in renamed {
+                assert_eq!(lib.filename_from_wd(wd), name, "gaps {}", gaps);
+            }
+            std::fs::remove_dir_all(&top).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_directory_moves_during_the_first_scan() {
+        let top = std::env::temp_dir().join(format!("first_scan_{}", std::process::id()));
+        let path = |name: &str| cat!(top.as_os_str().as_bytes(), "/", name);
+        std::fs::create_dir_all(top.join("app/docs/sub")).unwrap();
+        std::fs::create_dir_all(top.join("lib")).unwrap();
+        let mut lib = Inotifytools::new();
+        assert!(lib.initialize());
+        lib.follow_moves = true;
+        let events = IN_CREATE | IN_MOVE;
+        assert!(lib.watch_recursively(&path("app"), events));
+        std::fs::rename(top.join("app/docs"), top.join("lib/docs")).unwrap();
+        assert!(lib.watch_recursively(&path("lib"), events));
+
+        let watch_files = vec![path("app"), path("lib")];
+        let list = FileList { watch_files, exclude_files: HashSet::new() };
+        let mut moves = MoveTracker::new(&mut lib, list, true);
+        while let Some(event) = moves.next_event(&mut lib, events, Some(Duration::ZERO)) {
+            moves.handle(&mut lib, &event, true, events, false, &mut |_| ());
+        }
+        for dir in ["lib/docs/", "lib/docs/sub/"] {
+            std::fs::write(top.join(dir).join("new"), b"").unwrap();
+            let event = moves.next_event(&mut lib, events, Some(Duration::ZERO)).unwrap();
+            assert_eq!(lib.filename_from_wd(event.wd), path(dir));
+        }
+        std::fs::remove_dir_all(top).unwrap();
     }
 }

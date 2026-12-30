@@ -372,6 +372,7 @@ fn real_main() -> i32 {
     }
 
     let recursive = o.recursive != 0;
+    lib.follow_moves = o.monitor && recursive && !o.fanotify;
     let mut out = |m| output_error(sysl, m);
     if !watch_list(
         &mut lib,
@@ -388,7 +389,7 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
-    let mut moves = MoveTracker::new(list, o.monitor && recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, o.monitor && recursive);
     // Now, as directories can be renamed right after the message below.
     moves.settle(&mut lib);
 
@@ -407,10 +408,9 @@ fn real_main() -> i32 {
     let last_event = loop {
         let start = Instant::now();
         let event = loop {
-            moves.settle(&mut lib);
             let limit = (o.timeout > 0)
                 .then(|| Duration::from_secs(o.timeout as u64).saturating_sub(start.elapsed()));
-            match lib.next_event_timeout(limit) {
+            match moves.next_event(&mut lib, events, limit) {
                 // Only the library needs this one.  Don't extend the timeout for it.
                 Some(event) if event.mask as i32 & IN_MOVE_SELF & !orig_events != 0 => {}
                 Some(event) => break event,

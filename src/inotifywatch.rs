@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 use common::*;
 use inotifytools::cio::{self, strerror};
@@ -144,6 +145,7 @@ fn real_main() -> i32 {
         }
     };
     let mut out = |m: Vec<u8>| cio::err(&m);
+    lib.follow_moves = recursive && !o.fanotify;
     if !watch_list(
         &mut lib,
         &list,
@@ -158,7 +160,7 @@ fn real_main() -> i32 {
     ) {
         return EXIT_FAILURE;
     }
-    let mut moves = MoveTracker::new(list, recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, recursive);
     let num_watches = lib.get_num_watches() as u32;
 
     if o.verbose != 0 {
@@ -191,7 +193,16 @@ fn real_main() -> i32 {
     // Now wait till we get event
     loop {
         check_print_now(&mut lib, &o);
-        let event = lib.next_event(BLOCKING_TIMEOUT);
+        // Checking names can take a while. A signal in that time wouldn't
+        // interrupt the wait after it.
+        let mut event = moves.next_event(&mut lib, events, Some(Duration::ZERO));
+        if event.is_none() && lib.error() == 0 {
+            check_print_now(&mut lib, &o);
+            if DONE.load(Ordering::SeqCst) {
+                break;
+            }
+            event = moves.next_event(&mut lib, events, None);
+        }
         check_print_now(&mut lib, &o);
         match event {
             None => {

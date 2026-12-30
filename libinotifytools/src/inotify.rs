@@ -302,6 +302,15 @@ pub struct Inotifytools {
     settle_round: u64,
     /// First new watch to check, or zero to check all filenames after a rename.
     check_from: u64,
+    /// The command line tools follow renames during recursive scans. Library
+    /// callers manage names themselves.
+    pub follow_moves: bool,
+    /// The listed paths, with a final slash.
+    pub listed_dirs: HashSet<Vec<u8>>,
+    /// A scan can see a new name before we read the move from the old one.
+    previous: HashMap<u64, CString>,
+    /// The old names from such scans, until the move from there is read.
+    moved_early: HashMap<Vec<u8>, u64>,
 
     /// strftime format for `%T`; like the original, "" still counts as set.
     timefmt: Option<Vec<u8>>,
@@ -365,6 +374,10 @@ impl Inotifytools {
             last_moved: BTreeSet::new(),
             settle_round: 1,
             check_from: 0,
+            follow_moves: false,
+            listed_dirs: HashSet::new(),
+            previous: HashMap::new(),
+            moved_early: HashMap::new(),
             timefmt: None,
             regex: None,
             invert_regexp: false,
@@ -466,6 +479,8 @@ impl Inotifytools {
         self.extra_ids.clear();
         self.displaced.clear();
         self.last_moved.clear();
+        self.previous.clear();
+        self.moved_early.clear();
         self.watches.clear();
     }
 
@@ -532,6 +547,25 @@ impl Inotifytools {
                 }
             }
         };
+
+        // A scan can find a renamed directory before its move is read.
+        // inotify_add_watch gives us its original watch descriptor.
+        if self.follow_moves && filename.ends_with(b"/") {
+            if let Some(id) = self.watch_from_wd(wd) {
+                let old = self.watch(id).filename.to_bytes();
+                let owns_name = self.watch_from_filename(old) == Some(id);
+                if !owns_name || !self.still_there(wd, old) {
+                    if owns_name {
+                        let old = cstring(old);
+                        self.moved_early.insert(old.to_bytes().to_vec(), id);
+                        self.previous.entry(id).or_insert(old);
+                    }
+                    self.rename_watch(id, filename);
+                    self.filenames_unsure();
+                    return Some(wd);
+                }
+            }
+        }
 
         let id = self.next_id;
         self.next_id += 1;
@@ -617,6 +651,15 @@ impl Inotifytools {
             }
             _ => id,
         }
+    }
+
+    /// An exchange is reported as two moves. Whether `path` is in one of these
+    /// directories, but only the first move was read.
+    pub fn is_half_exchanged(&self, path: &[u8]) -> bool {
+        self.displaced.iter().any(|(name, (id, from))| {
+            (path.starts_with(name) || path.starts_with(from))
+                && self.still_there(self.watch(*id).wd, from)
+        })
     }
 
     /// A watch leaves its filename, so no exchange of that name can follow.
@@ -707,11 +750,98 @@ impl Inotifytools {
         self.watches.get_mut(&id).unwrap().filename = newname;
     }
 
+    /// A name may have been reused before we read the event for it.
+    pub fn still_there(&self, wd: i32, path: &[u8]) -> bool {
+        let file = self.file_from_wd(wd);
+        // A listed path can go through symlinks. Below it, one was left behind
+        // when the directory moved.
+        let below = (0..path.len())
+            .rev()
+            .filter(|&i| path[i] == b'/')
+            .take_while(|&i| !self.listed_dirs.contains(&path[..=i]));
+        file.is_some()
+            && file == file_id(path, false)
+            && !below.into_iter().any(|i| is_symlink(&path[..i]))
+    }
+
+    /// A new tree is taking this name. Keep the watches in case of a
+    /// rollback, but don't rename the old tree along with the new one. Without
+    /// `event`, the move of the old tree may not have been read yet.
+    pub fn forget_replaced(&mut self, dir: &[u8], event: bool) {
+        let names = self.by_filename.range(dir.to_vec()..);
+        let mut gone = Vec::new();
+        for (name, &id) in names.take_while(|(name, _)| name.starts_with(dir)) {
+            let wd = self.watch(id).wd;
+            if name.ends_with(b"/")
+                && !self.still_there(wd, name)
+                && self.watches_from_wd(wd).len() == 1
+            {
+                gone.push((name.clone(), id));
+            }
+        }
+        for (name, id) in gone {
+            if !event {
+                self.moved_early.insert(name.clone(), id);
+            }
+            self.forget_displaced(id);
+            self.by_filename.remove(&name);
+        }
+    }
+
+    /// A listed directory can return while the scan is still in its
+    /// children, before the scan gets to the directory itself.
+    pub fn restore_previous(&mut self, from: &[u8]) {
+        let mut back = Vec::new();
+        for (&id, old) in &self.previous {
+            if let Some(w) = self.watches.get(&id) {
+                if w.filename.to_bytes().starts_with(from) && self.still_there(w.wd, old.to_bytes())
+                {
+                    back.push((id, old.clone()));
+                }
+            }
+        }
+        for (id, path) in back {
+            self.previous.remove(&id);
+            self.rename_watch(id, path.to_bytes());
+        }
+    }
+
+    /// Whether the directory that moved away from `path` has its new name
+    /// already, and another one is there now.
+    pub fn moved_early(&mut self, path: &[u8]) -> bool {
+        let id = self.moved_early.remove(path);
+        let now = self.watch_from_filename(path);
+        id.is_some()
+            && id != now
+            && now.map_or(false, |now| self.still_there(self.watch(now).wd, path))
+    }
+
+    pub fn previous_name(&self, wd: i32) -> Option<&[u8]> {
+        self.previous.get(&self.watch_from_wd(wd)?).map(|p| p.to_bytes())
+    }
+
+    /// From here on events under this prefix use the names found in the scan.
+    pub fn finish_move(&mut self, prefix: &[u8]) {
+        self.previous.retain(|_, path| !path.to_bytes().starts_with(prefix));
+    }
+
+    /// Directories in a moved tree, including the tree itself.
+    pub fn directories_in(&self, dir: &[u8]) -> impl Iterator<Item = (i32, &[u8])> {
+        let names = self.by_filename.range(dir.to_vec()..);
+        let dir = dir.to_vec();
+        names
+            .take_while(move |(name, _)| name.starts_with(&dir))
+            .map(|(name, &id)| (self.watch(id).wd, &name[..]))
+    }
+
     /// Filename recorded for a watch (resolving fanotify filesystem watch
     /// fids).  The pointer stays valid until the watch is removed, renamed or
     /// forgotten after `IN_IGNORED`, or, for resolved fids, until the next
     /// resolution.
     fn filename_from_watch_id(&mut self, id: u64) -> *const c_char {
+        if let Some(old) = self.previous.get(&id) {
+            return old.as_ptr();
+        }
         let w = self.watch(id);
         if w.fid.is_none() || self.scope == WatchScope::Inode {
             return w.filename.as_ptr();
@@ -1126,8 +1256,10 @@ impl Inotifytools {
             let _ = &dirname;
             self.create_watch(wd, fidv, &filename, dirf);
             if let Some(id) = self.watch_from_wd(wd) {
-                let same = target.is_some() && target == file_id(fname, follow);
-                self.watches.get_mut(&id).unwrap().target = target.filter(|_| same);
+                // A known watch stays on its file, wherever that is now.
+                if target.is_some() && target == file_id(fname, follow) {
+                    self.watches.get_mut(&id).unwrap().target = target;
+                }
             }
         }
 
@@ -1897,6 +2029,24 @@ impl Inotifytools {
             if self.rd_u32(self.ret_off + 4) & IN_MOVE_SELF as u32 != 0 {
                 self.moved_itself(self.rd_u32(self.ret_off) as i32);
             }
+            if self.rd_u32(self.ret_off + 4) & IN_Q_OVERFLOW as u32 != 0 {
+                // The second half of an exchange may be lost.
+                self.displaced.clear();
+            }
+
+            // An old watch can still report the deletion of the directory
+            // itself. Don't report its children under a replacement's name.
+            if self.follow_moves && self.rd_u32(self.ret_off + 12) != 0 {
+                let wd = self.rd_u32(self.ret_off) as i32;
+                if let Some(id) = self.watch_from_wd(wd) {
+                    let name = self.watch(id).filename.to_bytes();
+                    if self.watch_from_filename(name) != Some(id)
+                        && !self.previous.contains_key(&id)
+                    {
+                        continue;
+                    }
+                }
+            }
 
             if self.regex.is_some() {
                 let mask = self.rd_u32(self.ret_off + 4) as i32;
@@ -2578,6 +2728,11 @@ pub fn file_id(path: &[u8], follow: bool) -> Option<(u64, u64)> {
     let path = std::ffi::OsStr::from_bytes(path);
     let meta = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
     meta.ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn is_symlink(path: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(path)).is_symlink()
 }
 
 /// Whether `path` is a directory (not following symlinks).  Prints a
