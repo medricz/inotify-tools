@@ -388,7 +388,7 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
-    let mut moves = MoveTracker::new(list, o.monitor && recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, o.monitor && recursive);
     // Now, as directories can be renamed right after the message below.
     moves.settle(&mut lib);
 
@@ -440,6 +440,7 @@ fn real_main() -> i32 {
             && (output_has_path || event.name.is_empty())
             && is_output_write(&mut lib, &event);
         let mask = if own { 0 } else { event.mask as i32 };
+        moves.check_moved(&mut lib, &event);
         // New directories bypass the library filter on recursive watches so
         // that we can watch their children, not necessarily report the event.
         let report = !has_include
@@ -448,7 +449,8 @@ fn real_main() -> i32 {
             || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
         let recursive = o.monitor && recursive;
-        let hidden = recursive && moves.is_hidden(&lib, event.wd);
+        let hidden =
+            recursive && (moves.is_hidden(&lib, event.wd) || lib.is_unlisted_event(&event));
         if report && o.quiet < 2 && mask & orig_events != 0 && !hidden {
             output_event(&mut lib, &o, &event);
         }

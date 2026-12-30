@@ -392,6 +392,160 @@ test_expect_success 'explicitly included paths are watched again despite @<dir>'
     touch_and_wait both/parent/keep/last
 '
 
+test_expect_success 'only the listed path in a recreated @<dir> is reported' '
+    mkdir -p part/skip/sub/keep incoming/other incoming/sub/other incoming/sub/keep/in &&
+    start_watch --monitor --format %w%f part @part/skip part/skip/sub/keep &&
+    rm -r part/skip &&
+    mkdir part/skip &&
+    touch_and_wait part/recreated &&
+    mv incoming/other incoming/sub part/skip/ &&
+    touch_and_wait part/filled &&
+    mv part/skip/other part/skip/renamed &&
+    touch part/skip/hidden part/skip/renamed/hidden part/skip/sub/other/hidden &&
+    touch_and_wait part/skip/sub/keep/in/seen &&
+    mv part/skip part/old &&
+    touch_and_wait part/old/renamed/last &&
+    printf "part/%s\n" skip recreated filled skip/sub/keep/in/seen old/renamed/last >expect &&
+    test_cmp expect actual
+'
+
+test_expect_success 'only the listed paths in a directory moved to @<dir> are reported' '
+    mkdir -p swap/skip/keep incoming/swap/keep incoming/swap/other beside &&
+    touch swap/skip/file &&
+    start_watch --monitor --format %w%f swap @swap/skip \
+        swap/skip/file "$PWD/swap/skip/keep" swap/skip/../../beside &&
+    rm -r swap/skip &&
+    mv incoming/swap swap/skip &&
+    touch_and_wait swap/moved &&
+    touch swap/skip/hidden swap/skip/other/hidden &&
+    touch_and_wait swap/skip/file &&
+    touch_and_wait swap/skip/keep/last &&
+    mkdir beside/new && wait_for_line swap/skip/../../beside/new actual &&
+    touch_and_wait swap/skip/../../beside/new/last &&
+    ! grep "/hidden$" actual
+'
+
+test_expect_success 'the rest of @<dir> is still not reported after it was somewhere else' '
+    mkdir -p rolled/skip/keep incoming/rolled/keep incoming/rolled/other &&
+    start_watch --monitor --format %w%f rolled @rolled/skip rolled/skip/keep &&
+    rm -r rolled/skip &&
+    mv incoming/rolled rolled/skip &&
+    touch_and_wait rolled/created &&
+    mv rolled/skip rolled-out &&
+    touch_and_wait rolled/left &&
+    mv rolled-out rolled/skip &&
+    touch_and_wait rolled/returned &&
+    touch rolled/skip/other/hidden &&
+    touch_and_wait rolled/skip/keep/last &&
+    ! grep "/hidden$" actual
+'
+
+test_expect_success 'a directory from @<dir> is reported after it replaced another one' '
+    mkdir -p deploy/skip/keep deploy/live incoming/deploy/other &&
+    start_watch --monitor --format %f deploy @deploy/skip deploy/skip/keep &&
+    rm -r deploy/skip &&
+    mv incoming/deploy deploy/skip &&
+    touch deploy/built && wait_for_line built actual &&
+    mv deploy/skip deployed &&
+    touch deploy/packed && wait_for_line packed actual &&
+    mv deploy/live replaced &&
+    mv deployed deploy/live &&
+    touch deploy/live/other/last && wait_for_line last actual
+'
+
+test_expect_success 'a directory from @<dir> is reported after the next one took its place' '
+    mkdir -p rotate/skip/keep rotate/live incoming/rotate/other away/next &&
+    start_watch --monitor --format %f rotate @rotate/skip rotate/skip/keep &&
+    rm -r rotate/skip &&
+    mv incoming/rotate rotate/skip &&
+    touch rotate/built && wait_for_line built actual &&
+    mv rotate/skip packed &&
+    mv away/next rotate/skip &&
+    mv rotate/live rotated &&
+    mv packed rotate/live &&
+    touch rotate/live/other/last && wait_for_line last actual
+'
+
+test_expect_success 'two moves that look like a rename to @<dir> do not hide events' '
+    mkdir -p moves/other moves/skip/keep away/new incoming/moves/lib &&
+    start_watch --monitor --format %f moves @moves/skip moves/skip/keep &&
+    rm -r moves/skip &&
+    mv incoming/moves moves/skip &&
+    touch moves/created && wait_for_line created actual &&
+    mv moves/skip/lib moves/lib &&
+    rm -r moves/skip &&
+    touch moves/removed && wait_for_line removed actual &&
+    mv moves/lib away/lib &&
+    mv away/new moves/skip &&
+    mv moves/other away/other &&
+    mv away/lib moves/lib &&
+    touch moves/back && wait_for_line back actual &&
+    touch moves/lib/last && wait_for_line last actual
+'
+
+test_expect_success 'a directory from @<dir> is reported if a filter hides that it was renamed' '
+    mkdir -p filtered/skip/keep incoming/filtered/other &&
+    start_watch --monitor --include "[.]txt$" --format %f filtered @filtered/skip filtered/skip/keep &&
+    rm -r filtered/skip &&
+    mv incoming/filtered filtered/skip &&
+    touch filtered/created.txt && wait_for_line created.txt actual &&
+    kill -STOP $watcher &&
+    test_when_finished "kill -CONT $watcher" &&
+    mv filtered/skip filtered/live &&
+    touch filtered/live/other/renamed.txt &&
+    mv filtered/live filtered/final &&
+    kill -CONT $watcher &&
+    wait_for_line renamed.txt actual &&
+    touch filtered/final/other/last.txt && wait_for_line last.txt actual
+'
+
+queue_limit=/proc/sys/fs/inotify/max_queued_events
+[ -r $queue_limit ] && test_set_prereq QUEUE_LIMIT
+
+test_expect_success QUEUE_LIMIT 'a directory from @<dir> is reported if its move can be missing' '
+    mkdir -p flood/skip/keep incoming/flood/other &&
+    start_watch --monitor --format %f flood @flood/skip flood/skip/keep &&
+    rm -r flood/skip &&
+    mv incoming/flood flood/skip &&
+    touch flood/created && wait_for_line created actual &&
+    kill -STOP $watcher &&
+    test_when_finished "kill -CONT $watcher" &&
+    seq -f "flood/%.0f" "$(cat "$queue_limit")" | xargs touch &&
+    mv flood/skip/other flood/live &&
+    kill -CONT $watcher &&
+    sleep 1 &&
+    touch flood/live/last && wait_for_line last actual
+'
+
+mkdir ex1 ex2 && mv --exchange -T ex1 ex2 2>/dev/null && test_set_prereq EXCHANGE
+
+test_expect_success EXCHANGE 'directories from @<dir> are reported after they were exchanged' '
+    mkdir -p traded/skip/keep traded/live incoming/traded incoming/next &&
+    start_watch --monitor --format %f traded @traded/skip traded/skip/keep &&
+    mv --exchange -T traded/skip traded/live &&
+    rm -r traded/skip &&
+    mkdir traded/skip && touch traded/created && wait_for_line created actual &&
+    mkdir traded/skip/web traded/skip/dist &&
+    touch traded/built && wait_for_line built actual &&
+    mv --exchange -T traded/live traded/skip/web &&
+    touch traded/live/first && wait_for_line first actual &&
+    mv --exchange -T incoming/traded traded/live &&
+    touch traded/packed && wait_for_line packed actual &&
+    mv traded/skip/dist traded/live/new &&
+    mv incoming/next traded/skip/next &&
+    touch traded/live/new/last && wait_for_line last actual
+'
+
+test_expect_success 'a listed symlink in a recreated @<dir> can have a new target' '
+    mkdir -p link/skip/1/keep incoming/link/2/keep &&
+    ln -s 1 link/skip/now && ln -s 2 incoming/link/now &&
+    start_watch --monitor --format %w%f link @link/skip link/skip/now/keep &&
+    rm -r link/skip &&
+    mv incoming/link link/skip &&
+    touch_and_wait link/created &&
+    touch_and_wait link/skip/2/keep/last
+'
+
 test_expect_success 'listed paths match @<dir> through absolute names, .. and symlinks' '
     mkdir -p mixed/other mixed/abs/keep mixed/dot/keep mixed/link/keep mixed/in \
         new/abs/keep new/dot/keep new/link/keep new/in/keep real/skip &&
