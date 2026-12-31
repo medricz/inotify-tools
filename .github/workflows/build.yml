@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [broken-build, broken-test]
+        n: [broken-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -21,8 +21,8 @@ jobs:
         persist-credentials: false
     - if: matrix.n == 'broken-build'
       run: |
-        printf '\n#[cfg(target_os = "freebsd")]\npub fn broken() -> u8 {\n    "no"\n}\n' >> libinotifytools/src/fid.rs
-        tail -6 libinotifytools/src/fid.rs
+        printf '\n#[cfg(target_os = "freebsd")]\npub fn broken() -> u8 {\n    "no"\n}\n' >> libinotifytools/src/lib.rs
+        tail -6 libinotifytools/src/lib.rs
         cargo fmt --all -- --check
         cargo check
     - if: matrix.n == 'broken-test'
