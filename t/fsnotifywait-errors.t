@@ -11,22 +11,20 @@ for --mount and --filesystem options
 
 # FreeBSD has no fanotify, so inotifywait stops when it tries to use it
 no_fanotify=
-if test "$(uname)" = "FreeBSD"; then
+if test_have_prereq FREEBSD; then
     no_fanotify="Couldn.t initialize fanotify"
-else
-    test_set_prereq NOT_FREEBSD
 fi
 
 # Test privilege requirements
 if ! is_root; then
-    test_expect_success NOT_FREEBSD 'filesystem watch requires appropriate privileges' '
+    test_expect_success !FREEBSD 'filesystem watch requires appropriate privileges' '
         ../../src/inotifywait --filesystem --timeout 1 / 2>error.log
         status=$?
         test $status -ne 0 &&
         grep -q "Operation not permitted" error.log
     '
 
-    test_expect_success NOT_FREEBSD 'mount watch requires appropriate privileges' '
+    test_expect_success !FREEBSD 'mount watch requires appropriate privileges' '
         ../../src/inotifywait --mount --timeout 1 / 2>error.log
         status=$?
         test $status -ne 0 &&
