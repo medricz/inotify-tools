@@ -6,6 +6,8 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::mem;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -197,6 +199,12 @@ pub(crate) struct Watch {
     unlisted: bool,
     /// The round in which its filename was found to be right, see `settle_filenames`.
     settled: u64,
+    /// If not empty, the directory is only watched for these entries.  Those
+    /// that are listed (true) are reported, others only lead to a listed path.
+    entries: HashMap<Vec<u8>, bool>,
+    /// Path of a deleted directory whose `dirf` is closed already.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    deleted: Option<PathBuf>,
 }
 
 impl Watch {
@@ -208,6 +216,18 @@ impl Watch {
 
     fn is_at(&self, path: &[u8]) -> bool {
         self.file.is_some() && self.file == file_id(path, false)
+    }
+
+    /// Whether the directory is watched for `name` and still at its filename.
+    fn has_entry(&self, name: &[u8]) -> bool {
+        self.entries.contains_key(name) && self.is_dir_in_place()
+    }
+
+    /// Moves of a directory that is only watched for some entries are not seen.
+    fn is_dir_in_place(&self) -> bool {
+        let link = || format!("/proc/self/fd/{}", self.dirf);
+        let dir = if self.dirf != 0 { file_id(link().as_bytes(), true) } else { self.file };
+        dir.is_some() && dir == file_id(self.filename.to_bytes(), false)
     }
 }
 
@@ -307,6 +327,12 @@ pub struct Inotifytools {
     check_from: u64,
     /// How many bytes may still be read, see `only_queued`.
     read_limit: Option<usize>,
+    /// Whether `watch_entry` was used.
+    watches_entries: bool,
+    /// Whether directories were watched since the deleted ones were closed.
+    has_new_dirs: bool,
+    /// Watches of directories closed since then because they were deleted.
+    closed_dirs: Vec<u64>,
     /// Excluded directories with listed paths in them (true), and listed paths
     /// (false).
     partly_excluded: HashMap<PathBuf, bool>,
@@ -378,6 +404,9 @@ impl Inotifytools {
             settle_round: 1,
             check_from: 0,
             read_limit: None,
+            watches_entries: false,
+            has_new_dirs: false,
+            closed_dirs: Vec::new(),
             partly_excluded: HashMap::new(),
             timefmt: None,
             regex: None,
@@ -483,6 +512,9 @@ impl Inotifytools {
         self.extra_ids.clear();
         self.displaced.clear();
         self.last_moved.clear();
+        self.watches_entries = false;
+        self.has_new_dirs = false;
+        self.closed_dirs.clear();
         self.partly_excluded.clear();
         self.watches.clear();
     }
@@ -580,6 +612,8 @@ impl Inotifytools {
             dropped: false,
             settled: 0,
             unlisted: false,
+            entries: HashMap::new(),
+            deleted: None,
             stats: WatchStats::default(),
         });
 
@@ -668,6 +702,20 @@ impl Inotifytools {
         }
     }
 
+    /// Whether a watch found at `newname` isn't at its old filename anymore, or
+    /// was only for some entries, as those don't have the name a path was given.
+    /// Moves out of a directory that is only watched for some entries are not seen.
+    /// With fanotify, only moves of a name that is known here are followed.
+    fn has_moved_to(&self, id: u64, newname: &[u8]) -> bool {
+        let w = self.watch(id);
+        let name = w.filename.to_bytes();
+        if self.fanotify_mode && newname.ends_with(b"/") {
+            return self.watches_entries && !self.by_filename.contains_key(newname);
+        }
+        let stays = w.entries.is_empty() && w.is_at(name);
+        self.watches_entries && w.file.is_some() && name != newname && !stays
+    }
+
     /// A watch leaves its filename, so no exchange of that name can follow.
     fn forget_displaced(&mut self, id: u64) {
         let name = self.watches[&id].filename.to_bytes();
@@ -724,6 +772,74 @@ impl Inotifytools {
         }
     }
 
+    /// With fanotify, nothing tells that a watched directory was deleted, and
+    /// its descriptor stays open.  Close those, but keep the path, as events
+    /// can still be queued.  Returns whether there were any.
+    #[cfg(target_os = "linux")]
+    fn close_deleted_dirs(&mut self) -> bool {
+        let before = self.closed_dirs.len();
+        if !self.fanotify_mode || !self.watches_entries {
+            return false;
+        }
+        for (id, w) in self.watches.iter_mut() {
+            let mut st: libc::stat = unsafe { mem::zeroed() };
+            if w.dirf == 0
+                || !w.filename.as_bytes().ends_with(b"/")
+                || unsafe { libc::fstat(w.dirf, &mut st) } != 0
+                || st.st_nlink != 0
+            {
+                continue;
+            }
+            let link = format!("/proc/self/fd/{}", w.dirf);
+            if let Ok(path) = std::fs::read_link(&link) {
+                w.deleted = Some(path);
+                let link = cstring(link.as_bytes());
+                let mask = (IN_ALL_EVENTS | fid::FAN_EVENT_ON_CHILD) as u64;
+                unsafe {
+                    // Without this, closing it causes another event.
+                    let (remove, cwd) = (fid::FAN_MARK_REMOVE, libc::AT_FDCWD);
+                    libc::fanotify_mark(self.fd, remove, mask, cwd, link.as_ptr());
+                    libc::close(mem::take(&mut w.dirf));
+                }
+                self.closed_dirs.push(*id);
+            }
+        }
+        self.closed_dirs.len() > before
+    }
+
+    /// Whether an open failed that can work now.
+    #[cfg(target_os = "linux")]
+    fn can_open_again(&mut self) -> bool {
+        errno() == libc::EMFILE && self.close_deleted_dirs()
+    }
+
+    /// Forget the directories closed before, and close those deleted since.
+    /// To be called when all events that were read are handled.
+    #[cfg(target_os = "linux")]
+    fn clean_deleted_dirs(&mut self) {
+        let mut queued: c_int = 0;
+        let status = unsafe { libc::ioctl(self.fd, libc::FIONREAD, &mut queued) };
+        if status != 0 || queued != 0 {
+            return;
+        }
+        self.has_new_dirs = false;
+        for id in mem::take(&mut self.closed_dirs) {
+            // Events of a listed file in it that is still open need the path.
+            let dir = self.watch(id).filename.as_bytes();
+            let inside = self.by_filename.range(dir.to_vec()..);
+            let mut inside = inside.take_while(|(name, _)| name.starts_with(dir));
+            let is_listed = |id: &u64| match &self.watch(*id).fid {
+                Some(f) => fid::info_type(f) == fid::FAN_EVENT_INFO_TYPE_FID,
+                None => false,
+            };
+            // The final statistics still list deleted files.
+            if !self.collect_stats && !inside.any(|(_, id)| is_listed(id)) {
+                self.destroy_watch(id);
+            }
+        }
+        self.close_deleted_dirs();
+    }
+
     fn remove_inotify_watch(&mut self, id: u64) -> bool {
         self.error = 0;
         let w = self.watch(id);
@@ -754,6 +870,35 @@ impl Inotifytools {
             self.take_filename(newname.to_bytes(), id, Some(old));
         }
         self.watches.get_mut(&id).unwrap().filename = newname;
+    }
+
+    /// A watched directory was found again.  With fanotify, the paths stored for
+    /// names in it can be from before a move: a filter can hide that, it can come
+    /// from a directory that is only watched for some entries, or a listed file
+    /// has the path already.
+    #[cfg(target_os = "linux")]
+    fn update_paths(&mut self, id: u64) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let w = self.watch(id);
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", w.dirf));
+        let (dir, key) = match (link, &w.fid) {
+            (Ok(dir), Some(key)) if w.dirf != 0 => (dir, key),
+            _ => return,
+        };
+        let mut files = Vec::new();
+        for start in fid::name_keys(key) {
+            let names = self.by_fid.range(&start..).take_while(|(key, _)| key.starts_with(&start));
+            files.extend(names.map(|(_, id)| *id));
+        }
+        for id in files {
+            let old = self.watch(id).filename.as_bytes();
+            let name = old.rsplit(|&c| c == b'/').next().unwrap();
+            let path = cat!(dir.as_os_str().as_bytes(), "/", name);
+            if path != old {
+                self.rename_watch(id, &path);
+            }
+        }
     }
 
     /// Filename recorded for a watch (resolving fanotify filesystem watch
@@ -947,6 +1092,9 @@ impl Inotifytools {
     /// listed path.  After a move, a filename can be wrong, so it isn't enough
     /// that it's in there: the watch must have been found there, too.
     pub fn is_unlisted_event(&self, ev: &Event) -> bool {
+        if let Some(w) = self.entries_watch(ev.wd, ev.mask) {
+            return w.entries.get(&ev.name) != Some(&true);
+        }
         if self.partly_excluded.is_empty() {
             return false;
         }
@@ -956,6 +1104,28 @@ impl Inotifytools {
                 let w = self.watch(id);
                 w.unlisted && self.is_unlisted(&cat!(w.filename, ev.name))
             })
+    }
+
+    /// The watch of the directory `wd`, or that a fanotify event was in, if it's
+    /// only watched for some entries.  `None` if the event is from another watch:
+    /// with fanotify, the parent or a listed file can also report events there.
+    fn entries_watch(&self, wd: i32, mask: u32) -> Option<&Watch> {
+        let asked_for = IN_CREATE | IN_MOVED_TO | IN_ISDIR | IN_IGNORED;
+        if !self.watches_entries || mask & !asked_for as u32 != 0 {
+            return None;
+        }
+        #[allow(unused_mut)]
+        let mut w = self.watch(self.watch_from_wd(wd)?);
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = w.fid.as_ref().and_then(|f| fid::dir_key(f)) {
+            w = self.watch(self.watch_from_fid(&dir)?);
+        }
+        Some(w).filter(|w| !w.entries.is_empty())
+    }
+
+    /// Whether the directory of `wd` is only watched for some entries.
+    pub fn is_for_entries(&self, wd: i32) -> bool {
+        self.entries_watch(wd, 0).is_some()
     }
 
     /// The directory `name` ("dir/") was moved out of a partly excluded one, or
@@ -1062,7 +1232,12 @@ impl Inotifytools {
         if oldname.is_empty() || newname.is_empty() {
             return;
         }
-        let entries: Vec<u64> = self.by_filename.values().copied().collect();
+        let mut entries: Vec<u64> = self.by_filename.values().copied().collect();
+        if self.fanotify_mode && self.watches_entries {
+            // A deleted or listed file can have the filename of another watch.
+            let held = |w: &Watch, id| self.by_filename.get(w.filename.as_bytes()) == Some(id);
+            entries.extend(self.watches.iter().filter(|(id, w)| !held(w, id)).map(|(id, _)| *id));
+        }
         let last_moved = mem::take(&mut self.last_moved);
         let mut exchange = false;
         let mut unsure = false;
@@ -1140,6 +1315,27 @@ impl Inotifytools {
 
     /// Set up watches on a list of files.
     pub fn watch_files(&mut self, filenames: &[&[u8]], events: i32) -> bool {
+        self.add_watches(filenames, events, None)
+    }
+
+    /// Watch a directory only to see when `name` appears in it, unless it's
+    /// watched already.  With `listed`, that is also reported.
+    pub fn watch_entry(&mut self, dir: &[u8], name: &[u8], listed: bool, events: i32) -> bool {
+        let changes = events & (IN_CREATE | IN_MOVED_TO);
+        let events = changes | events & (IN_ISDIR | IN_DONT_FOLLOW);
+        if changes == 0 || self.scope != WatchScope::Inode {
+            return true;
+        }
+        self.watches_entries = true;
+        self.add_watches(&[dir], events, Some((name, listed)))
+    }
+
+    fn add_watches(
+        &mut self,
+        filenames: &[&[u8]],
+        events: i32,
+        entry: Option<(&[u8], bool)>,
+    ) -> bool {
         self.assert_init();
         self.error = 0;
         #[allow(unused_mut)]
@@ -1151,9 +1347,18 @@ impl Inotifytools {
             let follow = events & IN_DONT_FOLLOW == 0;
             let target = if self.fanotify_mode { None } else { file_id(fname, follow) };
             let wd: c_int;
+            #[cfg(target_os = "linux")]
+            let mut encoded = None;
             if self.fanotify_mode {
                 #[cfg(target_os = "linux")]
                 {
+                    if entry.is_some() && isdir(fname) {
+                        // Before the mark, as only a watch filters its events.
+                        encoded = self.fanotify_encode_fid(&cpath, Some(&cat!(fname, "/")), follow);
+                        if encoded.is_none() {
+                            return false;
+                        }
+                    }
                     let mut flags = fid::FAN_MARK_ADD | self.scope.mark_type();
                     // Note: like the original, IN_DONT_FOLLOW is only honoured
                     // for the first file of the list.
@@ -1165,13 +1370,18 @@ impl Inotifytools {
                     wd = unsafe {
                         libc::fanotify_mark(self.fd, flags, mask, libc::AT_FDCWD, cpath.as_ptr())
                     };
+                    if let (true, Some((_, dirf))) = (wd < 0, &encoded) {
+                        unsafe { libc::close(*dirf) };
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     wd = -1;
                 }
             } else {
-                wd = self.add_watch(&cpath, events);
+                // Keep the events of a watch that is there already.
+                let add = if entry.is_some() { IN_MASK_ADD } else { 0 };
+                wd = self.add_watch(&cpath, events | add);
             }
             if wd < 0 {
                 if wd == -1 {
@@ -1204,7 +1414,9 @@ impl Inotifytools {
             let mut dirf: c_int = 0;
             #[cfg(target_os = "linux")]
             if wd == 0 {
-                match self.fanotify_encode_fid(&cpath, dirname.as_deref(), follow) {
+                match encoded
+                    .or_else(|| self.fanotify_encode_fid(&cpath, dirname.as_deref(), follow))
+                {
                     Some((f, d)) => {
                         fidv = Some(f);
                         dirf = d;
@@ -1213,7 +1425,47 @@ impl Inotifytools {
                 }
             }
             let _ = &dirname;
-            self.create_watch(wd, fidv, &filename, dirf);
+            #[allow(unused_mut)]
+            let mut known = self.watch_from_wd(wd);
+            #[cfg(target_os = "linux")]
+            if let Some(f) = &fidv {
+                known = self.watch_from_fid(f);
+            }
+            // With fanotify, a second watch would keep another descriptor open.
+            let reuse = self.watches_entries && fidv.is_some() && known.is_some();
+            if reuse && dirf != 0 {
+                unsafe { libc::close(dirf) };
+            }
+            self.has_new_dirs |= self.watches_entries && dirf != 0;
+            if entry.is_some() && known.map_or(false, |id| self.watch(id).entries.is_empty()) {
+                continue; // everything in it is watched already
+            }
+            if entry.is_none() || known.is_none() {
+                let moved = known.filter(|&id| self.has_moved_to(id, &filename));
+                // Events from before the move can still follow.
+                let unlisted = moved.map_or(true, |id| self.watch(id).unlisted);
+                if let Some(id) = moved {
+                    self.rename_watch(id, &filename);
+                }
+                let wd = if reuse { None } else { self.create_watch(wd, fidv, &filename, dirf) };
+                known = known.or_else(|| self.watch_from_wd(wd?));
+                if let Some(w) = known.and_then(|id| self.watches.get_mut(&id)) {
+                    w.unlisted &= unlisted;
+                    w.entries.clear();
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(id) = known.filter(|_| reuse) {
+                    self.update_paths(id);
+                }
+            }
+            if let (Some((name, listed)), Some(id)) = (entry, known) {
+                if !self.watch(id).is_dir_in_place() {
+                    self.rename_watch(id, &filename);
+                    self.watches.get_mut(&id).unwrap().entries.clear();
+                }
+                let entries = &mut self.watches.get_mut(&id).unwrap().entries;
+                *entries.entry(name.to_vec()).or_default() |= listed;
+            }
             if let Some(id) = self.watch_from_wd(wd) {
                 let same = target.is_some() && target == file_id(fname, follow);
                 self.watches.get_mut(&id).unwrap().target = target.filter(|_| same);
@@ -1564,6 +1816,9 @@ impl Inotifytools {
         if let Some(d) = dirname {
             let cd = cstring(d);
             dirf = unsafe { libc::open(cd.as_ptr(), libc::O_PATH) };
+            if dirf < 0 && self.can_open_again() {
+                dirf = unsafe { libc::open(cd.as_ptr(), libc::O_PATH) };
+            }
             if dirf < 0 {
                 ceprint!("Failed to open ", d, ": ", strerror(errno()), "\n");
                 return None;
@@ -1628,6 +1883,8 @@ impl Inotifytools {
         by_file: &mut bool,
         is_dir: bool,
     ) -> Option<*const c_char> {
+        use std::os::unix::ffi::OsStrExt;
+
         let mut mount_fd = libc::AT_FDCWD;
         let mut mounted_at_root = false;
 
@@ -1669,6 +1926,9 @@ impl Inotifytools {
                 }
             }
         }
+        let mut deleted = None;
+        // Closed at the end, unlike the one of a watch.
+        let _opened = if dirf > 0 { Some(unsafe { OwnedFd::from_raw_fd(dirf) }) } else { None };
         if dirf > 0 {
             // Got path by handle
         } else if self.scope != WatchScope::Inode {
@@ -1698,9 +1958,10 @@ impl Inotifytools {
                     return path;
                 }
             };
-            let wdirf = self.watch(id).dirf;
-            dirf = if wdirf != 0 { unsafe { libc::dup(wdirf) } } else { -1 };
-            if dirf < 0 {
+            let w = self.watch(id);
+            deleted = w.deleted.clone();
+            dirf = w.dirf;
+            if dirf == 0 && deleted.is_none() {
                 ceprint!("Failed to get directory fd.\n");
                 return None;
             }
@@ -1713,10 +1974,16 @@ impl Inotifytools {
         let buf = &mut self.fidname;
         // PATH_MAX - 2 because we have to append two characters to this path,
         // '/' and 0
-        let len = unsafe { libc::readlink(sym.as_ptr(), buf.as_mut_ptr().cast(), PATH_MAX - 2) };
+        let len = if let Some(path) = &deleted {
+            let path = path.as_os_str().as_bytes();
+            let len = path.len().min(PATH_MAX - 2);
+            buf[..len].copy_from_slice(&path[..len]);
+            len as isize
+        } else {
+            unsafe { libc::readlink(sym.as_ptr(), buf.as_mut_ptr().cast(), PATH_MAX - 2) }
+        };
         if len < 0 {
             ceprint!("Failed to resolve path from directory fd (", strerror(errno()), ").\n");
-            unsafe { libc::close(dirf) };
             return None;
         }
         let mut len = len as usize;
@@ -1724,7 +1991,6 @@ impl Inotifytools {
         // then the event is from outside the bind mount the filesystem watch was set on.
         if len == 1 && buf[0] == b'/' && !mounted_at_root {
             buf[0] = 0;
-            unsafe { libc::close(dirf) };
             if self.scope == WatchScope::Inode {
                 // "/", or a mount that doesn't have the directory
                 if let Some(path) = self.watched_file_path(f, file) {
@@ -1750,7 +2016,6 @@ impl Inotifytools {
             }
             buf[len + n] = 0;
         }
-        unsafe { libc::close(dirf) };
         Some(buf.as_ptr().cast())
     }
 
@@ -1785,7 +2050,12 @@ impl Inotifytools {
         self.error = 0;
         let cpath = cstring(path);
         let path = cpath.to_bytes();
-        let dir = unsafe { libc::opendir(cpath.as_ptr()) };
+        #[allow(unused_mut)]
+        let mut dir = unsafe { libc::opendir(cpath.as_ptr()) };
+        #[cfg(target_os = "linux")]
+        if dir.is_null() && self.can_open_again() {
+            dir = unsafe { libc::opendir(cpath.as_ptr()) };
+        }
         if dir.is_null() {
             let e = errno();
             // If not a directory, don't need to do anything special
@@ -1993,6 +2263,10 @@ impl Inotifytools {
                 if self.read_limit == Some(0) {
                     return false;
                 }
+                if self.has_new_dirs {
+                    #[cfg(target_os = "linux")]
+                    self.clean_deleted_dirs();
+                }
                 let remaining = match timeout {
                     None | Some(Duration::ZERO) => Duration::ZERO,
                     Some(limit) => match time_left(started, limit) {
@@ -2117,6 +2391,14 @@ impl Inotifytools {
 
             if self.rd_u32(self.ret_off + 4) & IN_MOVE_SELF as u32 != 0 {
                 self.moved_itself(self.rd_u32(self.ret_off) as i32);
+            }
+
+            // Skip other files in a directory that is only watched for some entries.
+            let (wd, mask) = (self.rd_u32(self.ret_off) as i32, self.rd_u32(self.ret_off + 4));
+            if let Some(w) = self.entries_watch(wd, mask) {
+                if !w.has_entry(&self.current_event().name) {
+                    continue;
+                }
             }
 
             if self.regex.is_some() {
@@ -2247,6 +2529,12 @@ impl Inotifytools {
         };
         let mut wd = self.watch_from_fid(&fid_bytes).map(|id| self.watch(id).wd);
         let mask = u64::from_ne_bytes(self.buf()[meta + 8..meta + 16].try_into().unwrap());
+        if wd.is_none() && self.watches_entries {
+            // Don't store a path for an event that is skipped anyway.
+            let dir = fid::dir_key(&fid_bytes).and_then(|dir| self.watch_from_fid(&dir));
+            let dir = dir.and_then(|id| self.entries_watch(self.watch(id).wd, mask as u32));
+            wd = dir.filter(|w| !w.has_entry(&name)).map(|w| w.wd);
+        }
         if wd.is_none() {
             let is_dir = mask as u32 & IN_ISDIR as u32 != 0;
             // After its directory and name, an event can have the file itself.

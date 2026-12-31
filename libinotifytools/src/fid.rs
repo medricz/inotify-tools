@@ -21,6 +21,7 @@
 pub const FAN_REPORT_FID: u32 = 0x0000_0200;
 pub const FAN_REPORT_DFID_NAME: u32 = 0x0000_0400 | 0x0000_0800;
 pub const FAN_MARK_ADD: u32 = 0x0000_0001;
+pub const FAN_MARK_REMOVE: u32 = 0x0000_0002;
 pub const FAN_MARK_DONT_FOLLOW: u32 = 0x0000_0004;
 pub const FAN_MARK_INODE: u32 = 0x0000_0000;
 pub const FAN_MARK_MOUNT: u32 = 0x0000_0010;
@@ -104,6 +105,36 @@ impl FidKey {
         let bytes = (0..len as usize).map(|i| get(f, i)).collect();
         FidKey { len, bytes }
     }
+
+    pub fn starts_with(&self, start: &FidKey) -> bool {
+        self.len == start.len && self.bytes.starts_with(&start.bytes)
+    }
+}
+
+/// The fid of the directory that a name is in, `None` for a fid without a name.
+pub fn dir_key(f: &[u8]) -> Option<Vec<u8>> {
+    if info_type(f) != FAN_EVENT_INFO_TYPE_DFID_NAME {
+        return None;
+    }
+    let mut k = f.to_vec();
+    k.resize(FID_HDR + handle_bytes(f) as usize, 0);
+    set_info_type(&mut k, FAN_EVENT_INFO_TYPE_DFID);
+    let len = k.len() as u16;
+    set_hdr_len(&mut k, len);
+    Some(k)
+}
+
+/// Lookup keys to start at for all names in the directory with the fid `dir`,
+/// one for each length that a fid can have, as names are sorted by that first.
+pub fn name_keys(dir: &[u8]) -> impl Iterator<Item = FidKey> {
+    let mut k = dir.to_vec();
+    set_info_type(&mut k, FAN_EVENT_INFO_TYPE_DFID_NAME);
+    let len = k.len();
+    // A name has up to 255 bytes, and the kernel pads it to a multiple of 4.
+    (len + 1..=len + 259).filter(|len| len % 4 == 0).map(move |len| {
+        set_hdr_len(&mut k, len as u16);
+        FidKey { len: len as u16, bytes: k.clone() }
+    })
 }
 
 /// A `struct fid` 20 bytes long identifying just a filesystem (fsid with a

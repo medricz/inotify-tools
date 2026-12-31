@@ -158,7 +158,7 @@ fn real_main() -> i32 {
     ) {
         return EXIT_FAILURE;
     }
-    let mut moves = MoveTracker::new(&mut lib, list, recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, recursive, events);
     let num_watches = lib.get_num_watches() as u32;
 
     if o.verbose != 0 {

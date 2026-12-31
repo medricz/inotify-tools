@@ -34,6 +34,16 @@ test_expect_success 'inotifywatch watches an explicitly included directory despi
     grep "both/skip/" actual
 '
 
+test_expect_success 'inotifywatch watches a recreated path in @<dir> again' '
+    mkdir -p again/skip/keep &&
+    start_watch --zero again @again/skip again/skip/keep &&
+    rmdir again/skip/keep &&
+    mkdir again/skip/keep again/skip/hidden &&
+    finish_watch 0 &&
+    test "$(grep -c "again/skip/keep/$" actual)" -eq 2 &&
+    grep "^1 .*again/skip/$" actual
+'
+
 test_expect_success 'inotifywatch reads @<dir> exclusions from --fromfile' '
     mkdir -p listed/keep listed/skip &&
     printf "listed\n@listed/skip/\n" >watch-list &&

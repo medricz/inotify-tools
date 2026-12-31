@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -543,22 +543,33 @@ pub struct MoveTracker {
     cookie: u32,
     /// Directories not to watch when they appear.
     exclude_dirs: HashSet<Vec<u8>>,
+    /// All excluded directories, also those with listed paths in them.
+    all_excluded: HashSet<Vec<u8>>,
+    /// Excluded directories, listed paths in them, and how those were typed.
+    listed: BTreeSet<(PathBuf, PathBuf, Vec<u8>)>,
 }
 
 impl MoveTracker {
-    pub fn new(lib: &mut Inotifytools, list: FileList, recursive: bool) -> MoveTracker {
+    pub fn new(
+        lib: &mut Inotifytools,
+        list: FileList,
+        recursive: bool,
+        events: i32,
+    ) -> MoveTracker {
         let mut exclude_dirs = if recursive { list.exclude_files } else { HashSet::new() };
+        let all_excluded = exclude_dirs.clone();
+        let mut listed_inside = BTreeSet::new();
         if !exclude_dirs.is_empty() {
             let cwd = current_dir();
             let mut links = HashMap::new();
             // Listed paths, the symlinks they use, and everything above those:
             // skipping one of them would lose a listed path that comes back.
             let mut keep = HashSet::new();
-            let mut listed = BTreeSet::new();
+            let mut listed = BTreeMap::new();
             for file in &list.watch_files {
                 let real = resolve(&mut links, cwd.clone(), Some(PathBuf::new()), file);
                 keep.extend(real.ancestors().map(PathBuf::from));
-                listed.insert(real);
+                listed.entry(real).or_insert(file);
             }
             keep.extend(links.keys().flat_map(|link| link.ancestors()).map(PathBuf::from));
             let mut partly_excluded = HashMap::new();
@@ -571,11 +582,16 @@ impl MoveTracker {
                 // A symlink in it or to it can lead somewhere else next time.
                 let mut paths = links.iter().flat_map(|(link, target)| [link, target]);
                 if !paths.any(|path| path.starts_with(&real)) {
-                    let dir = Path::new(OsStr::from_bytes(dir));
+                    // fanotify events have the real path.
+                    let dir = OsStr::from_bytes(dir);
+                    let dir = if lib.fanotify_mode() { &real } else { Path::new(dir) };
                     partly_excluded.insert(dir.to_path_buf(), true);
                     let inside = listed.range(real.clone()..);
-                    let inside = inside.map_while(|file| file.strip_prefix(&real).ok());
-                    partly_excluded.extend(inside.map(|file| (dir.join(file), false)));
+                    for (file, name) in inside.take_while(|(file, _)| file.starts_with(&real)) {
+                        let path = dir.join(file.strip_prefix(&real).unwrap());
+                        partly_excluded.insert(path.clone(), false);
+                        listed_inside.insert((dir.to_path_buf(), path, name.to_vec()));
+                    }
                 }
                 false
             });
@@ -586,7 +602,47 @@ impl MoveTracker {
                 lib.set_partly_excluded(partly_excluded);
             }
         }
-        MoveTracker { moved_from: None, cookie: 0, exclude_dirs }
+        let listed = listed_inside;
+        let moves = MoveTracker { moved_from: None, cookie: 0, exclude_dirs, all_excluded, listed };
+        moves.watch_parents(lib, Path::new(""), events);
+        moves
+    }
+
+    /// Watch directories at or below `created` that are above a listed path in an
+    /// excluded directory, to see when it is recreated.
+    fn watch_parents(&self, lib: &mut Inotifytools, created: &Path, events: i32) {
+        for (excluded, path, _) in &self.listed {
+            let below: Vec<_> = path.ancestors().take_while(|dir| dir != excluded).collect();
+            for entry in below.into_iter().rev() {
+                let dir = entry.parent().filter(|dir| dir.starts_with(created));
+                if let (Some(dir), Some(name)) = (dir, entry.file_name()) {
+                    let (dir, name) = (dir.as_os_str().as_bytes(), name.as_bytes());
+                    // If this fails, everything else still works.
+                    lib.watch_entry(dir, name, entry == path, events);
+                }
+            }
+        }
+    }
+
+    /// Watch the listed paths at or below a path that just appeared.
+    fn watch_listed(
+        &self,
+        lib: &mut Inotifytools,
+        event: &Event,
+        events: i32,
+        out: &mut dyn FnMut(Vec<u8>),
+    ) {
+        let path = lib.filename_from_event(event);
+        let path = cat!(path.filename[..path.dirnamelen], path.eventname);
+        let path = Path::new(OsStr::from_bytes(&path));
+        self.watch_parents(lib, path, events);
+        for (_, _, name) in self.listed.iter().filter(|(_, p, _)| p.starts_with(path)) {
+            if !lib.watch_tree(name, events, &self.all_excluded, true)
+                && lib.error() != libc::ENOENT
+            {
+                out(cat!("Couldn't watch ", name, ": ", strerror(lib.error()), "\n"));
+            }
+        }
     }
 
     /// To be called before reporting an event.  If it isn't the other half of
@@ -635,10 +691,18 @@ impl MoveTracker {
         out: &mut dyn FnMut(Vec<u8>),
     ) {
         let mask = event.mask as i32;
+        let in_excluded = lib.is_for_entries(event.wd);
+        let mut was_excluded = false;
         // MOVED_FROM not followed by MOVED_TO: it left the tree, unwatch it.
         if let Some(mf) = &self.moved_from {
-            if mask & IN_MOVED_TO == 0 {
-                if !lib.remove_watch_by_filename(mf) {
+            was_excluded = lib.is_for_entries(lib.wd_from_filename(mf));
+            let other_move = event.cookie != self.cookie && (in_excluded || was_excluded);
+            let excluded = in_excluded && lib.is_unlisted_event(event);
+            // fanotify can merge both halves of an exchange at one name.
+            let exchanged = mask & IN_MOVED_FROM != 0;
+            if mask & IN_MOVED_TO == 0 || exchanged || other_move || excluded {
+                // With fanotify, there is nothing to remove, but also no error.
+                if !lib.remove_watch_by_filename(mf) && lib.error() != 0 {
                     out(cat!("Error removing watch on ", mf, ": ", strerror(lib.error()), "\n"));
                 }
                 // Its subdirectories are still watched.
@@ -665,6 +729,9 @@ impl MoveTracker {
             lib.filenames_unsure();
         }
         if mask & IN_CREATE != 0 || (self.moved_from.is_none() && mask & IN_MOVED_TO != 0) {
+            if in_excluded {
+                return self.watch_listed(lib, event, events, out);
+            }
             // New file - if it is a directory, watch it
             let new_file = match lib.dirpath_from_event(event) {
                 Some(f) if !f.is_empty() && isdir(&f) => f,
@@ -695,6 +762,12 @@ impl MoveTracker {
                 // The event is only unlisted if the new place is.
                 if !lib.is_unlisted_event(event) {
                     lib.directory_left(&new_name);
+                }
+                let for_entries = lib.is_for_entries(lib.wd_from_filename(&new_name));
+                if was_excluded || for_entries || in_excluded {
+                    // Different paths can be excluded in it at its new place.
+                    // With fanotify, it can also be another directory.
+                    self.handle(lib, event, recursive, events, announce, out);
                 }
             }
         }

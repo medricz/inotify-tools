@@ -519,6 +519,15 @@ test_expect_success QUEUE_LIMIT 'a directory from @<dir> is reported if its move
 
 mkdir ex1 ex2 && mv --exchange -T ex1 ex2 2>/dev/null && test_set_prereq EXCHANGE
 
+test_expect_success EXCHANGE 'all of @<dir> is reported after it was exchanged' '
+    mkdir -p switched/skip/keep switched/live/keep &&
+    start_watch --monitor --format %w%f switched @switched/skip switched/skip/keep &&
+    mv --exchange -T switched/live switched/skip &&
+    touch_and_wait switched/exchanged &&
+    touch_and_wait switched/live/first &&
+    touch_and_wait switched/skip/keep/last
+'
+
 test_expect_success EXCHANGE 'directories from @<dir> are reported after they were exchanged' '
     mkdir -p traded/skip/keep traded/live incoming/traded incoming/next &&
     start_watch --monitor --format %f traded @traded/skip traded/skip/keep &&
@@ -544,6 +553,353 @@ test_expect_success 'a listed symlink in a recreated @<dir> can have a new targe
     mv incoming/link link/skip &&
     touch_and_wait link/created &&
     touch_and_wait link/skip/2/keep/last
+'
+
+test_expect_success 'a listed path is watched again if only it is recreated' '
+    mkdir -p only/skip/keep only/skip/sub/keep only/skip/all/keep &&
+    touch only/skip/file &&
+    start_watch --monitor --event CREATE,CLOSE_WRITE --format "%e %w%f" only @only/skip \
+        only/skip/keep "$PWD/only/skip/sub/keep" ./only/skip/all ./only/skip/all/keep \
+        ./only/skip/file &&
+    touch only/skip/all/1 && wait_for_line "CREATE ./only/skip/all/1" actual &&
+    wait_for_line "CLOSE_WRITE,CLOSE ./only/skip/all/1" actual &&
+    rm -r only/skip/keep only/skip/sub only/skip/all &&
+    mkdir only/skip/keep only/skip/sub only/skip/all only/skip/hidden &&
+    touch only/created && wait_for_line "CREATE only/created" actual &&
+    mkdir only/skip/sub/keep only/skip/all/keep &&
+    touch only/again && wait_for_line "CREATE only/again" actual &&
+    touch only/skip/hidden/hidden only/skip/sub/hidden &&
+    touch only/skip/keep/2 && wait_for_line "CREATE only/skip/keep/2" actual &&
+    touch only/skip/sub/keep/3 && wait_for_line "CREATE $PWD/only/skip/sub/keep/3" actual &&
+    touch only/skip/all/keep/4 && wait_for_line "CREATE ./only/skip/all/keep/4" actual &&
+    touch only/skip/all/5 && wait_for_line "CREATE ./only/skip/all/5" actual &&
+    echo >only/new && mv only/new only/skip/file &&
+    touch only/saved && wait_for_line "CREATE only/saved" actual &&
+    echo >only/skip/file && wait_for_line "CLOSE_WRITE,CLOSE ./only/skip/file" actual &&
+    grep "CREATE,ISDIR only/skip/keep$" actual &&
+    grep "CREATE,ISDIR only/skip/all$" actual &&
+    ! grep -e hidden -e "skip/sub$" actual &&
+    ! grep "watch only" error
+'
+
+test_expect_success 'recreating a listed path does not extend the timeout if nothing is reported' '
+    mkdir -p unseen/skip/sub/keep &&
+    start_watcher inotifywait "Watches established." --inotify --timeout 2 --event MODIFY \
+        --recursive --monitor unseen @unseen/skip unseen/skip/sub/keep &&
+    {
+        (
+            for _ in $(seq 100); do
+                rm -r unseen/skip/sub && mkdir -p unseen/skip/sub/keep && sleep 0.05 || exit 1
+            done
+            touch recreated
+        ) &
+    } &&
+    writes=$! &&
+    test_when_finished "kill $writes; wait $writes; :" &&
+    finish_watch 2 &&
+    test_must_be_empty actual &&
+    kill -0 "$writes" &&
+    test ! -e recreated
+'
+
+test_expect_success 'a listed path is watched again after another one took its place' '
+    mkdir -p placed/skip/keep placed/dir incoming/placed incoming/next incoming/more/keep away &&
+    start_watch --monitor --format %w%f placed @placed/skip placed/skip/keep &&
+    mv placed/skip/keep placed/skip/old &&
+    touch_and_wait placed/moved &&
+    # A listed directory keeps its name if it is renamed in there.
+    touch placed/skip/old/1 && wait_for_line placed/skip/keep/1 actual &&
+    mv placed/skip/old placed/skip/keep &&
+    touch_and_wait placed/skip/keep/2 &&
+    mv placed/skip/keep placed/skip/old &&
+    mv incoming/placed placed/skip/keep &&
+    touch_and_wait placed/replaced &&
+    touch_and_wait placed/skip/keep/3 &&
+    mv placed/skip/keep placed/skip/old &&
+    touch_and_wait placed/ready &&
+    mv placed/dir away/placed && mv incoming/next placed/skip/keep &&
+    touch_and_wait placed/again &&
+    touch away/placed/wrong &&
+    touch_and_wait placed/skip/keep/last &&
+    ! grep wrong actual &&
+    mv placed/skip away/gone && mv incoming/more placed/more &&
+    touch_and_wait placed/gone &&
+    touch away/gone/keep/old &&
+    touch_and_wait placed/more/keep/new &&
+    ! grep "more/.*old" actual
+'
+
+test_expect_success 'a listed path is watched after the directory above it is replaced' '
+    mkdir -p above/skip/sub/keep above/stage/keep away/above &&
+    start_watch --monitor --format %w%f above @above/skip above/skip/sub/keep &&
+    mv above/skip/sub away/above &&
+    mv above/stage above/skip/sub &&
+    touch_and_wait above/replaced &&
+    touch above/skip/sub/hidden &&
+    touch_and_wait above/skip/sub/keep/last &&
+    ! grep hidden actual
+'
+
+test_expect_success 'all of @<dir> is reported after it was renamed, and the listed path when it is back' '
+    mkdir -p named/skip/keep named/skip/other incoming/named/keep &&
+    start_watch --monitor --include "[.]txt$" --format %w%f named @named/skip named/skip/keep &&
+    mv named/skip named/new &&
+    touch_and_wait named/renamed.txt &&
+    touch_and_wait named/new/first.txt &&
+    touch_and_wait named/new/other/second.txt &&
+    mv incoming/named named/skip &&
+    touch_and_wait named/back.txt &&
+    rmdir named/skip/keep && mkdir named/skip/keep &&
+    touch_and_wait named/again.txt &&
+    touch_and_wait named/skip/keep/last.txt
+'
+
+test_expect_success 'events are reported if their directory was moved to a new @<dir> right after' '
+    mkdir -p late/skip/keep late/dir &&
+    start_watch --monitor --format %f late @late/skip late/skip/keep &&
+    kill -STOP $watcher &&
+    test_when_finished "kill -CONT $watcher" &&
+    rm -r late/skip &&
+    mkdir -p late/skip/keep &&
+    touch late/dir/seen &&
+    mv late/dir late/skip/dir &&
+    kill -CONT $watcher &&
+    wait_for_line seen actual
+'
+
+test_expect_success FANOTIFY 'only the listed path is watched again with fanotify' '
+    mkdir -p fan-only/skip/sub/keep away/fan-only &&
+    ln -s fan-only fan-link &&
+    start_watch --fanotify --monitor --format %w%f \
+        fan-link/ @fan-link/skip fan-link/skip/sub/keep &&
+    rm -r fan-only/skip/sub &&
+    mkdir fan-only/skip/sub fan-only/skip/hidden &&
+    touch_and_wait "$PWD/fan-only/created" &&
+    mkdir fan-only/skip/sub/keep &&
+    touch_and_wait "$PWD/fan-only/again" &&
+    touch_and_wait "$PWD/fan-only/skip/sub/keep/seen" &&
+    mv fan-only/skip fan-only/new &&
+    touch_and_wait "$PWD/fan-only/renamed" &&
+    touch_and_wait "$PWD/fan-only/new/last" &&
+    ! grep /hidden actual error &&
+    ! grep "skip/sub$" actual &&
+    mv fan-only/new away/fan-only &&
+    touch_and_wait "$PWD/fan-only/moved" &&
+    ! grep "Error" error
+'
+
+test_expect_success 'a replaced path is only reported where it is listed' '
+    mkdir -p place/skip/live/keep place/skip/last/keep2 &&
+    start_watch --monitor --event CREATE --format %w%f place @place/skip \
+        place/skip/live/keep place/skip/last/keep2 &&
+    mv place/skip/live place/skip/old &&
+    rmdir place/skip/old/keep && mkdir place/skip/old/keep &&
+    touch_and_wait place/first &&
+    ! grep keep actual &&
+    rm -r place/skip/last && mv place/skip/old place/skip/last &&
+    touch_and_wait place/second &&
+    mkdir place/skip/last/keep2 &&
+    touch_and_wait place/third &&
+    touch_and_wait place/skip/last/keep2/seen &&
+    mkdir -p place/skip/live/keep &&
+    touch_and_wait place/fourth &&
+    touch_and_wait place/skip/live/keep/seen
+'
+
+test_expect_success FANOTIFY 'a replaced path is only reported where it is listed with fanotify' '
+    mkdir -p fan-place/skip/live/keep &&
+    start_watch --fanotify --monitor --format %w%f \
+        fan-place @fan-place/skip fan-place/skip/live/keep &&
+    mv fan-place/skip/live fan-place/skip/old &&
+    rmdir fan-place/skip/old/keep && mkdir fan-place/skip/old/keep &&
+    touch_and_wait "$PWD/fan-place/replaced" &&
+    mkdir -p fan-place/skip/live/keep &&
+    touch_and_wait "$PWD/fan-place/back" &&
+    touch_and_wait "$PWD/fan-place/skip/live/keep/seen" &&
+    ! grep "/old/keep$" actual
+'
+
+test_expect_success FANOTIFY '@<dir> in a listed path stays unwatched with fanotify when that is replaced' '
+    mkdir -p fan-in/skip/keep/skip/keep incoming/fan-in/skip/keep &&
+    start_watch --fanotify --monitor --format %w%f fan-in @fan-in/skip \
+        fan-in/skip/keep @fan-in/skip/keep/skip fan-in/skip/keep/skip/keep &&
+    rm -r fan-in/skip/keep &&
+    mv incoming/fan-in fan-in/skip/keep &&
+    touch_and_wait "$PWD/fan-in/replaced" &&
+    touch fan-in/skip/keep/skip/hidden &&
+    touch_and_wait "$PWD/fan-in/skip/keep/seen" &&
+    touch_and_wait "$PWD/fan-in/skip/keep/skip/keep/last" &&
+    ! grep "/hidden$" actual
+'
+
+test_expect_success 'a directory moved to a listed path is watched completely' '
+    mkdir -p onto/skip/keep onto/new/sub &&
+    start_watch --monitor --format %w%f onto @onto/skip onto/skip/keep @onto/new/sub &&
+    rmdir onto/skip/keep &&
+    touch_and_wait onto/removed &&
+    mv onto/new onto/skip/keep &&
+    touch_and_wait onto/moved &&
+    touch_and_wait onto/skip/keep/sub/seen
+'
+
+test_expect_success FANOTIFY 'no event of a listed file is lost with fanotify after @<dir> is recreated' '
+    mkdir -p fan-new/skip && touch fan-new/skip/file &&
+    start_watch --fanotify --monitor --format "%e %w%f" --event close_write --event delete \
+        fan-new @fan-new/skip fan-new/skip/file &&
+    rm -r fan-new/skip && mkdir fan-new/skip &&
+    touch fan-new/created && wait_for_line "CREATE $PWD/fan-new/created" actual &&
+    touch fan-new/skip/file && rm fan-new/skip/file &&
+    wait_for_line "DELETE $PWD/fan-new/skip/file" actual &&
+    grep "CLOSE_WRITE.* $PWD/fan-new/skip/file$" actual
+'
+
+test_expect_success FANOTIFY 'a listed path is watched again with fanotify right after another move' '
+    mkdir -p fan-two/skip/keep fan-two/dir incoming/fan-two away &&
+    start_watch --fanotify --monitor --format %w%f \
+        "$PWD/fan-two" "@$PWD/fan-two/skip" "$PWD/fan-two/skip/keep" &&
+    rmdir fan-two/skip/keep &&
+    touch_and_wait "$PWD/fan-two/removed" &&
+    mv fan-two/dir away/fan-two && mv incoming/fan-two fan-two/skip/keep &&
+    touch_and_wait "$PWD/fan-two/moved" &&
+    touch_and_wait "$PWD/fan-two/skip/keep/seen"
+'
+
+test_expect_success FANOTIFY,PROC_FDINFO 'replacing listed paths often with fanotify opens few files' '
+    mkdir -p fan-often/skip/keep && touch fan-often/skip/file fan-often/skip/keep/file &&
+    start_watch --fanotify --monitor --format %w%f \
+        fan-often @fan-often/skip fan-often/skip/file \
+        fan-often/skip/keep fan-often/skip/keep/file &&
+    touch_and_wait "$PWD/fan-often/before" &&
+    files=$(ls /proc/$watcher/fd | wc -l) &&
+    for i in 1 2 3 4 5; do
+        touch fan-often/new && mv fan-often/new fan-often/skip/file || return 1
+    done &&
+    touch_and_wait "$PWD/fan-often/after" &&
+    test $(ls /proc/$watcher/fd | wc -l) -eq $files &&
+    for i in 1 2 3; do
+        rm -r fan-often/skip/keep && mkdir fan-often/skip/keep &&
+        touch fan-often/skip/keep/file && touch_and_wait "$PWD/fan-often/again-$i" || return 1
+    done &&
+    # Those of the deleted directories are closed after the last event.
+    for i in $(seq 20); do
+        test $(ls /proc/$watcher/fd | wc -l) -eq $files && return 0
+        sleep 0.05
+    done &&
+    return 1
+'
+
+test_expect_success FANOTIFY 'a big listed directory is replaced within the open-file limit with fanotify' '
+    for i in $(test_seq 1 40); do
+        mkdir -p fan-big/skip/keep/$i incoming/fan-big/$i || return 1
+    done &&
+    limit=$(ulimit -n) && ulimit -S -n 64 &&
+    start_watch --fanotify --monitor --format %w%f fan-big @fan-big/skip fan-big/skip/keep &&
+    ulimit -S -n $limit &&
+    kill -STOP $watcher &&
+    touch fan-big/skip/keep/1/last &&
+    rm -r fan-big/skip/keep && mv incoming/fan-big fan-big/skip/keep &&
+    mkdir fan-big/other &&
+    kill -CONT $watcher &&
+    touch_and_wait "$PWD/fan-big/moved" &&
+    grep "^$PWD/fan-big/skip/keep/1.*/last$" actual &&
+    for i in other skip/keep $(test_seq 1 40 | sed s,^,skip/keep/,); do
+        touch_and_wait "$PWD/fan-big/$i/seen" || return 1
+    done
+'
+
+test_expect_success FANOTIFY,PROC_FDINFO 'the open-file limit hides no listed path with fanotify and shows no other one' '
+    mkdir -p fan-full/skip/keep/out/in &&
+    set -- fan-full @fan-full/skip fan-full/skip/keep \
+        @fan-full/skip/keep/out fan-full/skip/keep/out/in &&
+    start_watch --fanotify --monitor --format %w%f "$@" &&
+    files=$(ls /proc/$watcher/fd | wc -l) && kill $watcher &&
+    limit=$(ulimit -n) &&
+    for less in 0 1 2; do
+        ulimit -S -n $((files - less)) &&
+        start_watch --fanotify --monitor --format %w%f "$@" &&
+        ulimit -S -n $limit &&
+        touch fan-full/skip/hidden$less fan-full/skip/keep/out/hidden$less &&
+        touch_and_wait "$PWD/fan-full/skip/keep/$less" &&
+        touch_and_wait "$PWD/fan-full/skip/keep/out/in/$less" &&
+        ! grep hidden actual error && kill $watcher || return 1
+    done
+'
+
+test_expect_success FANOTIFY 'events of a deleted directory keep their path with fanotify' '
+    mkdir -p fan-late/skip/keep fan-late/dir &&
+    start_watch --fanotify --monitor --format %w%f \
+        fan-late @fan-late/skip fan-late/skip/keep &&
+    kill -STOP $watcher &&
+    rmdir fan-late/skip/keep && mkdir fan-late/skip/keep &&
+    touch fan-late/dir/last && rm -r fan-late/dir &&
+    kill -CONT $watcher &&
+    touch_and_wait "$PWD/fan-late/after" &&
+    grep "^$PWD/fan-late/dir.*/last$" actual
+'
+
+test_expect_success FANOTIFY 'a listed file keeps its path with fanotify after its directory is gone' '
+    mkdir -p fan-open/skip/keep fan-open/dir && touch fan-open/dir/log &&
+    start_watch --fanotify --monitor --format %w%f --event create --event modify \
+        fan-open @fan-open/skip fan-open/skip/keep fan-open/dir/log &&
+    exec 5>>fan-open/dir/log &&
+    test_when_finished "exec 5>&-" &&
+    rm -r fan-open/dir &&
+    for new in 1 2; do
+        mkdir fan-open/$new && wait_for_line "$PWD/fan-open/$new" actual || return 1
+    done &&
+    echo text >&5 &&
+    wait_for_line "$PWD/fan-open/dir (deleted)/log" actual
+'
+
+test_expect_success FANOTIFY 'a listed file is reported with fanotify under the new name of @<dir>' '
+    for include in . /new; do
+        rm -rf fan-warm && mkdir -p fan-warm/skip && touch fan-warm/skip/file &&
+        start_watch --fanotify --monitor --include $include --format %w%f --event modify \
+            "$PWD/fan-warm" "@$PWD/fan-warm/skip" "$PWD/fan-warm/skip/file" &&
+        echo text >fan-warm/skip/file &&
+        touch_and_wait "$PWD/fan-warm/new-file" &&
+        mv fan-warm/skip fan-warm/new &&
+        echo text >fan-warm/new/file &&
+        wait_for_line "$PWD/fan-warm/new/file" actual &&
+        mv fan-warm/new fan-warm/newer &&
+        echo text >fan-warm/newer/file &&
+        wait_for_line "$PWD/fan-warm/newer/file" actual &&
+        kill $watcher || return 1
+    done
+'
+
+test_expect_success FANOTIFY 'events from before a rename keep the old path with fanotify' '
+    mkdir -p fan-queue/skip/keep fan-queue/dir && touch fan-queue/dir/first &&
+    start_watch --fanotify --monitor --include "/dir/|/last" --format %w%f --event modify \
+        fan-queue @fan-queue/skip fan-queue/skip/keep &&
+    echo 1 >>fan-queue/dir/first && wait_for_line "$PWD/fan-queue/dir/first" actual &&
+    kill -STOP $watcher &&
+    echo 2 >>fan-queue/dir/first && mv fan-queue/dir fan-queue/new &&
+    echo 3 >fan-queue/last &&
+    kill -CONT $watcher &&
+    wait_for_line "$PWD/fan-queue/last" actual &&
+    test "$(grep -c "/dir/first$" actual)" = 2
+'
+
+test_expect_success FANOTIFY 'other directories can be renamed twice with fanotify' '
+    mkdir -p fan-twice/skip/keep fan-twice/dir &&
+    start_watch --fanotify --monitor --format %w%f --event modify \
+        fan-twice @fan-twice/skip fan-twice/skip/keep &&
+    mv fan-twice/dir fan-twice/stage && touch_and_wait "$PWD/fan-twice/1" &&
+    echo 1 >fan-twice/stage/file &&
+    wait_for_line "$PWD/fan-twice/stage/file" actual &&
+    mv fan-twice/stage fan-twice/final && touch_and_wait "$PWD/fan-twice/2" &&
+    echo 2 >>fan-twice/final/file &&
+    wait_for_line "$PWD/fan-twice/final/file" actual
+'
+
+test_expect_success FANOTIFY 'all of @<dir> is reported with fanotify after it got a used name' '
+    mkdir -p fan-used/skip/keep fan-used/new &&
+    start_watch --fanotify --monitor --format %w%f \
+        "$PWD/fan-used" "@$PWD/fan-used/skip" "$PWD/fan-used/skip/keep" &&
+    rmdir fan-used/new && mv fan-used/skip fan-used/new &&
+    touch_and_wait "$PWD/fan-used/renamed" &&
+    touch_and_wait "$PWD/fan-used/new/last"
 '
 
 test_expect_success 'listed paths match @<dir> through absolute names, .. and symlinks' '

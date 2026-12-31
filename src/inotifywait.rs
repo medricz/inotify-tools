@@ -388,7 +388,7 @@ fn real_main() -> i32 {
         return EXIT_FAILURE;
     }
 
-    let mut moves = MoveTracker::new(&mut lib, list, o.monitor && recursive);
+    let mut moves = MoveTracker::new(&mut lib, list, o.monitor && recursive, events);
     // Now, as directories can be renamed right after the message below.
     moves.settle(&mut lib);
 
@@ -449,9 +449,10 @@ fn real_main() -> i32 {
             || !is_new_directory_event(mask)
             || lib.event_matches_filter(&event);
         let recursive = o.monitor && recursive;
+        let report = report && mask & orig_events != 0;
         let hidden =
             recursive && (moves.is_hidden(&lib, event.wd) || lib.is_unlisted_event(&event));
-        if report && o.quiet < 2 && mask & orig_events != 0 && !hidden {
+        if report && o.quiet < 2 && !hidden {
             output_event(&mut lib, &o, &event);
         }
 
@@ -465,8 +466,8 @@ fn real_main() -> i32 {
         if !o.monitor {
             break event;
         }
-        // Hidden events can also cause IN_Q_OVERFLOW and IN_IGNORED, which nobody asked for.
-        if !hidden && event.mask as i32 & events != 0 {
+        // Events that aren't reported, also an overflow of the queue, don't extend the timeout.
+        if report && !hidden {
             start = Instant::now();
             expired = false;
         }
