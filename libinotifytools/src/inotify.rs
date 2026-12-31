@@ -302,6 +302,8 @@ pub struct Inotifytools {
     settle_round: u64,
     /// First new watch to check, or zero to check all filenames after a rename.
     check_from: u64,
+    /// How many bytes may still be read, see `only_queued`.
+    read_limit: Option<usize>,
 
     /// strftime format for `%T`; like the original, "" still counts as set.
     timefmt: Option<Vec<u8>>,
@@ -369,6 +371,7 @@ impl Inotifytools {
             last_moved: BTreeSet::new(),
             settle_round: 1,
             check_from: 0,
+            read_limit: None,
             timefmt: None,
             regex: None,
             invert_regexp: false,
@@ -1848,6 +1851,20 @@ impl Inotifytools {
         self.next_events_raw_timeout(timeout, 1).then(|| self.current_event())
     }
 
+    /// While `on`, return only events that were queued when it was turned on.
+    pub fn only_queued(&mut self, on: bool) {
+        if !on {
+            self.read_limit = None;
+        } else if self.read_limit.is_none() {
+            let mut bytes: c_uint = 0;
+            // For fanotify, the size doesn't include file names.  Only finish what was read.
+            if !self.fanotify_mode {
+                unsafe { libc::ioctl(self.fd, libc::FIONREAD, &mut bytes) };
+            }
+            self.read_limit = Some(bytes as usize);
+        }
+    }
+
     /// Get the next event, waiting until roughly `num_events` events are
     /// available.  `timeout` in seconds; negative blocks.
     pub fn next_events(&mut self, timeout: c_long, num_events: c_int) -> Option<Event> {
@@ -1912,6 +1929,9 @@ impl Inotifytools {
             }
 
             if !buffered {
+                if self.read_limit == Some(0) {
+                    return false;
+                }
                 let remaining = match timeout {
                     None | Some(Duration::ZERO) => Duration::ZERO,
                     Some(limit) => match time_left(started, limit) {
@@ -1971,12 +1991,9 @@ impl Inotifytools {
 
                 let cap = EVENT_SIZE * MAX_EVENTS;
                 let off = (self.bytes.max(0) as usize).min(cap);
+                let size = self.read_limit.map_or(cap - off, |limit| limit.min(cap - off));
                 let n = unsafe {
-                    libc::read(
-                        self.fd,
-                        self.evbuf.as_mut_ptr().cast::<u8>().add(off).cast(),
-                        cap - off,
-                    )
+                    libc::read(self.fd, self.evbuf.as_mut_ptr().cast::<u8>().add(off).cast(), size)
                 };
                 if n < 0 {
                     self.error = errno();
@@ -1989,6 +2006,7 @@ impl Inotifytools {
                     return false;
                 }
                 self.this_bytes = n as isize;
+                self.read_limit = self.read_limit.map(|limit| limit - n as usize);
             }
 
             // more_events:
@@ -3253,6 +3271,29 @@ mod tests {
         assert!(!lib.filenames_match(wd, |_| true));
         lib.cleanup();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_queued_events_are_returned() {
+        let (mut lib, dir) = new_session("queued");
+        assert!(lib.watch_file(dir.as_bytes(), IN_CREATE));
+        let create = |name: &str| std::fs::write(format!("{}/{}", dir, name), "").unwrap();
+        let next = |lib: &mut Inotifytools| {
+            lib.next_event_timeout(Some(Duration::from_millis(100))).map(|event| event.name)
+        };
+        create("a");
+        create("b");
+        lib.only_queued(true);
+        create("c");
+        assert_eq!(next(&mut lib).unwrap(), b"a");
+        lib.only_queued(true);
+        assert_eq!(next(&mut lib).unwrap(), b"b");
+        assert!(next(&mut lib).is_none());
+        assert_eq!(lib.error(), 0);
+        lib.only_queued(false);
+        assert_eq!(next(&mut lib).unwrap(), b"c");
+        lib.cleanup();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
