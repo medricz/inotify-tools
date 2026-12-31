@@ -731,7 +731,7 @@ impl Inotifytools {
             // The filename of a directory watch always ends with '/'. Do not
             // use the last event, it may describe another watch.
             let is_dir = w.filename.as_bytes().ends_with(b"/");
-            if let Some(p) = self.filename_from_fid(&f, &[], &mut false, is_dir) {
+            if let Some(p) = self.filename_from_fid(&f, &[], None, &mut false, is_dir) {
                 if unsafe { *p } != 0 {
                     return p;
                 }
@@ -1412,7 +1412,8 @@ impl Inotifytools {
     }
 
     /// Resolve the path of a fid (+ name) into the internal filename
-    /// buffer.  `file` is the fid of the file itself, or empty.  `by_file` is
+    /// buffer.  `file` is the fid of the file itself, or empty.  `watched_dir`
+    /// is the watch of the directory, if the event is of itself.  `by_file` is
     /// set if only that gave the path.  Returns a pointer to the buffer, or
     /// `None` to fall back to the stored filename.
     #[cfg(target_os = "linux")]
@@ -1420,6 +1421,7 @@ impl Inotifytools {
         &mut self,
         f: &[u8],
         file: &[u8],
+        watched_dir: Option<u64>,
         by_file: &mut bool,
         is_dir: bool,
     ) -> Option<*const c_char> {
@@ -1449,7 +1451,11 @@ impl Inotifytools {
         let self_nondir_fid = fid::info_type(f) == fid::FAN_EVENT_INFO_TYPE_FID && !is_dir;
         let flags = if self_nondir_fid { libc::O_PATH } else { libc::O_DIRECTORY };
         let mut h = fid::aligned_handle(f);
-        let mut dirf = unsafe { sys::open_by_handle_at(mount_fd, h.as_mut_ptr().cast(), flags) };
+        let mut dirf = match watched_dir {
+            // Opening the directory each time could cause events for other watchers.
+            Some(id) => unsafe { libc::dup(self.watch(id).dirf) },
+            None => unsafe { sys::open_by_handle_at(mount_fd, h.as_mut_ptr().cast(), flags) },
+        };
         if dirf > 0 && mount_fd == libc::AT_FDCWD && self.scope == WatchScope::Inode {
             // The same handle can be another file on another filesystem.
             let mut here: libc::statfs = unsafe { mem::zeroed() };
@@ -2016,20 +2022,25 @@ impl Inotifytools {
             if fid::handle_type(&file) == fid::FILEID_BTRFS_WITHOUT_PARENT {
                 fid::clear_fsid_val1(&mut file);
             }
+            // The watch of the directory, if this is an event of the directory itself
+            let mut dir = fid_bytes.clone();
+            fid::set_info_type(&mut dir, fid::FAN_EVENT_INFO_TYPE_DFID);
+            let watched_dir = self.watch_from_fid(&dir).filter(|&id| self.watch(id).dirf != 0);
             let mut by_file = false;
             let filename = self
-                .filename_from_fid(&fid_bytes, &file, &mut by_file, is_dir)
+                .filename_from_fid(&fid_bytes, &file, watched_dir, &mut by_file, is_dir)
                 .map(|p| unsafe { CStr::from_ptr(p) }.to_bytes().to_vec());
             let mut empty_path = false;
             if let Some(f) = filename.as_ref() {
                 if !f.is_empty() {
                     // The directory can be renamed later, so check it each time.
-                    let key = if by_file { None } else { Some(fid_bytes.clone()) };
+                    let once = by_file || watched_dir.is_some();
+                    let key = if once { None } else { Some(fid_bytes.clone()) };
                     match self.create_watch(0, key, f, 0) {
                         Some(w) => wd = Some(w),
                         None => return false,
                     }
-                    if by_file {
+                    if once {
                         self.event_watch = wd.and_then(|w| self.watch_from_wd(w));
                     }
                 } else {
@@ -2037,10 +2048,12 @@ impl Inotifytools {
                 }
             }
 
-            // Count events of a watched file, whether its path was found or not. The path
-            // can be the one of another watch by now.
+            // Count events of a watched file or directory, whether its path was found or
+            // not. The path can be the one of another watch by now.
             // An event like MOVE_SELF only has the file.
-            if by_file || wd.is_none() {
+            if let Some(id) = watched_dir {
+                self.count_wd = Some(self.watch(id).wd);
+            } else if by_file || wd.is_none() {
                 let file = if file.is_empty() { &fid_bytes } else { &file };
                 self.count_wd = self.watch_from_file(file).map(|id| self.watch(id).wd);
             }
