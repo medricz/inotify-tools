@@ -5,8 +5,6 @@ test_description='inotifywait --monitor and a log inside the watched directory'
 . ./watch-common.sh
 . ./sharness.sh
 
-test "$(uname)" = "FreeBSD" || test_set_prereq NOT_FREEBSD
-test "$(uname)" = "Linux" && test_set_prereq LINUX
 test "$(id -u)" = 0 || test_set_prereq NOT_ROOT
 
 test_expect_success 'writes to the own log are not reported' '
@@ -28,7 +26,7 @@ test_expect_success 'writes to the own log are not reported' '
 '
 
 # FreeBSD reports our own writes under each name of the log
-test_expect_success NOT_FREEBSD 'writes to another name of the log are reported' '
+test_expect_success !FREEBSD 'writes to another name of the log are reported' '
     mkdir links &&
     touch outside &&
     ln outside links/inside &&
@@ -48,7 +46,7 @@ test_expect_success NOT_FREEBSD 'writes to another name of the log are reported'
     exec 7<&-
 '
 
-test_expect_success NOT_FREEBSD 'another name of the log ends in " (deleted)"' '
+test_expect_success !FREEBSD 'another name of the log ends in " (deleted)"' '
     mkdir suffix &&
     touch suffix/log &&
     ln suffix/log "suffix/log (deleted)" &&
@@ -85,7 +83,7 @@ test_expect_success 'new files with the old name of the log are reported' '
 
 # Not a regular file, but it can be watched, and then our writes come back as
 # events
-test_expect_success LINUX 'writes to a watched named pipe are not reported' '
+test_expect_success !FREEBSD 'writes to a watched named pipe are not reported' '
     mkfifo pipe &&
     touch other &&
     exec 7<>pipe &&
@@ -100,7 +98,7 @@ test_expect_success LINUX 'writes to a watched named pipe are not reported' '
     exec 7<&-
 '
 
-test_expect_success LINUX 'writes to a pipe watched as /proc/self/fd/1 are not reported' '
+test_expect_success !FREEBSD 'writes to a pipe watched as /proc/self/fd/1 are not reported' '
     rm -f error &&
     touch other &&
     {
@@ -116,7 +114,7 @@ test_expect_success LINUX 'writes to a pipe watched as /proc/self/fd/1 are not r
 '
 
 # On Linux, this also removes the setuid bit, in the same event
-test_expect_success LINUX,NOT_ROOT 'another program empties a setuid log' '
+test_expect_success !FREEBSD,NOT_ROOT 'another program empties a setuid log' '
     mkdir setuid &&
     touch setuid/log &&
     chmod u+s setuid/log &&
@@ -138,7 +136,7 @@ test_expect_success 'a log in a directory with the name of a renamed one' '
 
 # On UFS, FreeBSD does not report the first write to the log after the move.
 # Then nothing separates the two moves, and they look like a rename.
-test_expect_success NOT_FREEBSD 'a directory moved in after another one was moved out' '
+test_expect_success !FREEBSD 'a directory moved in after another one was moved out' '
     mkdir -p tree/first incoming &&
     start_watcher inotifywait "Watches established." \
         --monitor --recursive --event MOVE --event MODIFY --format "%e %w%f" \

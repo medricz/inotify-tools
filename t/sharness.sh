@@ -874,6 +874,7 @@ done
 
 test -n "$TEST_LONG" && test_set_prereq EXPENSIVE
 test -n "$TEST_INTERACTIVE" && test_set_prereq INTERACTIVE
+test "$(uname)" = "FreeBSD" && test_set_prereq FREEBSD
 
 # Make sure this script ends with code 0
 :

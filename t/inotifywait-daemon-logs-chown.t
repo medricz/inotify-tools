@@ -11,7 +11,7 @@ even if that is a relative path
 
 # On FreeBSD, chown does nothing if the owner stays the same, and only root
 # can change it.
-if test "$(uname)" != "FreeBSD" || is_root; then
+if test_have_prereq !FREEBSD || is_root; then
     test_set_prereq CHOWN
 fi
 
@@ -22,7 +22,7 @@ run_() {
     # inotifywait has been set up.
     timeout=2 &&
     touch $logfile test-file &&
-    { test "$(uname)" != "FreeBSD" || chown nobody test-file; } &&
+    { test_have_prereq !FREEBSD || chown nobody test-file; } &&
     {(sleep 1 && chown $(id -u) test-file)&} &&
 
     export LD_LIBRARY_PATH="../../libinotifytools/src/"
