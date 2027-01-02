@@ -5,16 +5,8 @@ test_description='Files and directories deleted while inotifywait --recursive sc
 . ./watch-common.sh
 . ./sharness.sh
 
-# With both files gone, GNU find only prints the second if readdir() gave its type
-mkdir types && touch types/a types/b
-if find --version >/dev/null 2>&1 &&
-    [ "$(find types -type f -exec rm -f types/a types/b \; -print 2>/dev/null | wc -l)" -eq 1 ]; then
-    skip_all="This filesystem does not report file types"
-    test_done
-fi
-
 # Waiting for sub/file catches a scan that ends at a missing file listed before sub
-test_expect_success 'inotifywait starts while files come and go (needs a filesystem that reports file types)' '
+test_expect_success 'inotifywait starts while files come and go' '
     mkdir -p tree/sub &&
     files=$(for i in $(seq 500); do echo $i sub/$i; done) &&
     { (cd tree && until test -e ../stop || ! kill -0 $$; do
